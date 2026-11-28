@@ -21,6 +21,39 @@ pub enum Content {
     Nodes(Vec<Node>),
 }
 
+impl Node {
+    pub fn new(tag: impl Into<String>, attrs: &[(&str, &str)], content: Content) -> Self {
+        Self {
+            tag: tag.into(),
+            attrs: attrs.iter().map(|(key, value)| ((*key).to_owned(), (*value).to_owned())).collect(),
+            content,
+        }
+    }
+
+    pub fn attr(&self, key: &str) -> Option<&str> {
+        self.attrs.iter().find(|(existing, _)| existing == key).map(|(_, value)| value.as_str())
+    }
+
+    pub fn children(&self) -> &[Node] {
+        match &self.content {
+            Content::Nodes(children) => children,
+            _ => &[],
+        }
+    }
+
+    pub fn child(&self, tag: &str) -> Option<&Node> {
+        self.children().iter().find(|child| child.tag == tag)
+    }
+
+    pub fn content_bytes(&self) -> Option<&[u8]> {
+        match &self.content {
+            Content::Bytes(bytes) => Some(bytes),
+            Content::Text(text) => Some(text.as_bytes()),
+            _ => None,
+        }
+    }
+}
+
 mod tag {
     pub const LIST_EMPTY: u8 = 0;
     pub const DICTIONARY_0: u8 = 236;

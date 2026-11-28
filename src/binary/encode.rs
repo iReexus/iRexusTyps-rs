@@ -174,7 +174,7 @@ fn pack_hex(byte: u8) -> u8 {
 
 fn write_packed(out: &mut Vec<u8>, value: &str, packed_tag: u8, pack: fn(u8) -> u8) {
     let bytes = value.as_bytes();
-    let odd = bytes.len() % 2 != 0;
+    let odd = !bytes.len().is_multiple_of(2);
     out.push(packed_tag);
     out.push(bytes.len().div_ceil(2) as u8 | if odd { 0x80 } else { 0 });
     for pair in bytes.chunks(2) {
