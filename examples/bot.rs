@@ -58,12 +58,14 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
 }
 
 async fn respond(client: &Client, message: &IncomingMessage, received_at: Instant, stats: &Mutex<Stats>, started: Instant) {
+    let ping_started = Instant::now();
     let ping = client.ping().await.map_or_else(|error| format!("gagal ({error})"), |rtt| format!("{} ms", rtt.as_millis()));
+    let ping_wait = ping_started.elapsed();
     let stats = *stats.lock().unwrap_or_else(|poisoned| poisoned.into_inner());
     let uptime = started.elapsed().as_secs();
-    let respond_ms = received_at.elapsed().as_secs_f64() * 1000.0;
+    let respond_ms = received_at.elapsed().saturating_sub(ping_wait).as_secs_f64() * 1000.0;
     let text = [
-        "iRexusTyps-rs".to_owned(),
+        "iRexusTyps-rs (Rust)".to_owned(),
         format!("Respond time: {respond_ms:.2} ms"),
         format!("Ping server WA: {ping}"),
         format!("CPU bot: {:.1}% | CPU sistem: {:.1}%", stats.process_cpu, stats.system_cpu),
@@ -73,7 +75,7 @@ async fn respond(client: &Client, message: &IncomingMessage, received_at: Instan
             format_bytes(stats.system_used),
             format_bytes(stats.system_total)
         ),
-        format!("Uptime: {}j {}m {}d", uptime / 3600, uptime / 60 % 60, uptime % 60),
+        format!("Uptime: {}d {}h {}m {}s", uptime / 86400, uptime / 3600 % 24, uptime / 60 % 60, uptime % 60),
     ]
     .join("\n");
     match client.send_text(&message.chat, &text, Some(message)).await {
