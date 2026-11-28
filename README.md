@@ -20,17 +20,21 @@ top of audited primitives (curve25519-dalek, RustCrypto AES-GCM/HKDF/SHA-2, rust
 | IQ queries, pre-key generation and upload, notification acks | done | Baileys `getNextPreKeysNode` vectors; live server accepted 812 pre-keys |
 | Reconnect with exponential backoff | done | |
 | Key store (SQLite, `session-rs/keys.db`) | done | |
-| Signal sessions, message encrypt/decrypt, sender keys | next | |
+| Signal 1:1 sessions (X3DH, Double Ratchet), pkmsg/msg encrypt and decrypt | done | libsignal pkmsg vectors; bidirectional ratchet ping-pong against libsignal; live phone |
+| Incoming messages: decrypt, receipts, acks, peer message storage | done | live |
+| Sending 1:1 text: usync devices, pre-key bundles, device fan-out, own-device DSM | done, awaiting live reply test | |
+| Group messages (sender keys), retry receipts | next | |
 | Media upload/download, app state sync | planned | |
 
-After linking, the engine only logs incoming nodes. Messages are deliberately not acked yet:
-Signal decryption is the next milestone, and acking undecrypted peer messages would drop the
-app state keys the primary phone sends to a new device.
+The example bot answers only `.resp` (respond time, WA server ping, CPU and RAM). Every other
+message is decrypted, receipted and logged without a reply. Group messages are not decrypted yet,
+so they stay unreceipted until sender keys land. Decrypted peer messages from the primary phone
+(app state keys, history sync) are stored in the key store for later processing.
 
 ## Try it
 
 ```sh
-cargo run --example qr
+cargo run --release --example bot
 ```
 
 Set `RUST_LOG=debug` for more detail.
@@ -53,6 +57,7 @@ node oracle/gen-binary-vectors.mjs ../iRexusTyps/lib tests/vectors/binary.json
 node oracle/gen-noise-vectors.mjs ../iRexusTyps/lib tests/vectors/noise.json
 node oracle/gen-pairing-vectors.mjs ../iRexusTyps/lib tests/vectors/pairing.json
 node oracle/gen-prekey-vectors.mjs ../iRexusTyps/lib tests/vectors/prekeys.json
+node oracle/gen-signal-vectors.mjs ../iRexusTyps tests/vectors/signal.json
 cargo test
 ```
 

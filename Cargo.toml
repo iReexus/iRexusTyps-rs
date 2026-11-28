@@ -7,8 +7,10 @@ description = "Native Rust WhatsApp Web client library, successor of the iRexusT
 publish = false
 
 [dependencies]
+aes = "0.8"
 aes-gcm = "0.10"
 base64 = "0.22"
+cbc = { version = "0.1", features = ["alloc"] }
 curve25519-dalek = { version = "4", features = ["digest"] }
 flate2 = "1"
 futures-util = { version = "0.3", default-features = false, features = ["sink", "std"] }
@@ -34,4 +36,5 @@ protox = "0.9"
 [dev-dependencies]
 hex = "0.4"
 qrcode = { version = "0.14", default-features = false }
+sysinfo = { version = "0.40", default-features = false, features = ["system"] }
 tracing-subscriber = { version = "0.3", features = ["env-filter"] }

@@ -1,22 +1,30 @@
 use std::io;
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
+use prost::Message as _;
 use tokio::sync::{Mutex, mpsc};
-use tracing::{info, warn};
+use tokio::task::JoinHandle;
+use tracing::{debug, info, warn};
 
 use crate::auth::{Creds, Me};
-use crate::binary::jid::S_WHATSAPP_NET;
+use crate::binary::jid::{self, S_WHATSAPP_NET};
 use crate::binary::{Content, Node};
-use crate::crypto::KeyPair;
+use crate::crypto::{self, KeyPair};
+use crate::message::{self, IncomingMessage};
 use crate::prekeys::{self, INITIAL_PRE_KEY_COUNT, MIN_PRE_KEY_COUNT};
+use crate::proto::Message;
+use crate::signal::{self, LocalIdentity, PreKeyBundle, SessionRecord, SignalError};
 use crate::socket::{Event, Socket, SocketError, SocketHandle};
 use crate::store::{Store, StoreError};
 
 const MIN_BACKOFF: Duration = Duration::from_secs(1);
 const MAX_BACKOFF: Duration = Duration::from_secs(60);
 const UPLOAD_RETRIES: u32 = 3;
+const SESSION_KIND: &str = "session";
+const IDENTITY_KIND: &str = "identity-key";
+const PEER_MESSAGE_KIND: &str = "peer-message";
 
 #[derive(Debug, thiserror::Error)]
 pub enum ClientError {
@@ -28,6 +36,20 @@ pub enum ClientError {
     Socket(#[from] SocketError),
     #[error("stored key is corrupt: {0}")]
     CorruptKey(#[from] serde_json::Error),
+    #[error("signal: {0}")]
+    Signal(#[from] SignalError),
+    #[error("message: {0}")]
+    Plaintext(#[from] message::PlaintextError),
+    #[error("not connected")]
+    NotConnected,
+    #[error("not logged in")]
+    NotLoggedIn,
+    #[error("invalid jid {0}")]
+    InvalidJid(String),
+    #[error("unsupported encryption type {0}")]
+    UnsupportedEncryption(String),
+    #[error("message could not be encrypted for any device")]
+    NoRecipients,
 }
 
 #[derive(Debug)]
@@ -35,130 +57,468 @@ pub enum ClientEvent {
     Qr(String),
     Paired(Me),
     Connected(Me),
+    Message { message: Box<IncomingMessage>, received_at: Instant },
     Node(Node),
 }
 
 #[derive(Clone)]
-struct Shared {
+pub struct Client {
     creds: Arc<Mutex<Creds>>,
     creds_path: PathBuf,
     store: Store,
     upload_lock: Arc<Mutex<()>>,
+    signal_lock: Arc<Mutex<()>>,
+    socket: Arc<std::sync::Mutex<Option<SocketHandle>>>,
 }
 
-pub async fn run(session_dir: &Path, version: [u32; 3], events: mpsc::Sender<ClientEvent>) -> Result<(), ClientError> {
-    let creds_path = session_dir.join("creds.json");
-    let shared = Shared {
-        creds: Arc::new(Mutex::new(Creds::load_or_generate(&creds_path).await?)),
-        creds_path,
-        store: Store::open(&session_dir.join("keys.db")).await?,
-        upload_lock: Arc::new(Mutex::new(())),
-    };
-    let mut backoff = MIN_BACKOFF;
-    while !events.is_closed() {
-        let snapshot = shared.creds.lock().await.clone();
-        let reason = match Socket::connect(&snapshot, version).await {
-            Ok((socket, socket_events)) => {
-                let (reason, connected) = drive(&shared, socket.handle(), socket_events, &events).await?;
-                socket.close();
-                if connected {
-                    backoff = MIN_BACKOFF;
-                }
-                reason
-            }
-            Err(error) => error,
+impl Client {
+    pub async fn start(
+        session_dir: &Path,
+        version: [u32; 3],
+    ) -> Result<(Self, mpsc::Receiver<ClientEvent>, JoinHandle<Result<(), ClientError>>), ClientError> {
+        let creds_path = session_dir.join("creds.json");
+        let client = Self {
+            creds: Arc::new(Mutex::new(Creds::load_or_generate(&creds_path).await?)),
+            creds_path,
+            store: Store::open(&session_dir.join("keys.db")).await?,
+            upload_lock: Arc::new(Mutex::new(())),
+            signal_lock: Arc::new(Mutex::new(())),
+            socket: Arc::new(std::sync::Mutex::new(None)),
         };
-        if reason.is_restart_required() {
-            info!("server requested restart");
-            continue;
-        }
-        if !reason.is_transient() {
-            return Err(reason.into());
-        }
-        warn!(%reason, ?backoff, "connection closed, reconnecting");
-        tokio::time::sleep(backoff).await;
-        backoff = (backoff * 2).min(MAX_BACKOFF);
+        let (events_tx, events_rx) = mpsc::channel(256);
+        let runner = client.clone();
+        let task = tokio::spawn(async move { runner.run(version, events_tx).await });
+        Ok((client, events_rx, task))
     }
-    Ok(())
-}
 
-async fn drive(
-    shared: &Shared,
-    socket: SocketHandle,
-    mut socket_events: mpsc::Receiver<Event>,
-    events: &mpsc::Sender<ClientEvent>,
-) -> Result<(SocketError, bool), ClientError> {
-    let mut connected = false;
-    while let Some(event) = socket_events.recv().await {
-        let forwarded = match event {
-            Event::Qr(qr) => ClientEvent::Qr(qr),
-            Event::Paired(paired) => {
-                let mut creds = shared.creds.lock().await;
-                creds.me = Some(paired.me.clone());
-                creds.account = Some(paired.account);
-                creds.platform = paired.platform;
-                creds.save(&shared.creds_path).await?;
-                info!(jid = %paired.me.id, "paired");
-                ClientEvent::Paired(paired.me)
-            }
-            Event::Connected { lid } => {
-                connected = true;
-                let me = {
-                    let mut creds = shared.creds.lock().await;
-                    let changed = creds.me.as_mut().filter(|me| lid.is_some() && me.lid != lid).map(|me| me.lid = lid).is_some();
-                    if changed {
-                        creds.save(&shared.creds_path).await?;
+    fn socket(&self) -> Result<SocketHandle, ClientError> {
+        self.socket.lock().unwrap_or_else(|poisoned| poisoned.into_inner()).clone().ok_or(ClientError::NotConnected)
+    }
+
+    fn set_socket(&self, handle: Option<SocketHandle>) {
+        *self.socket.lock().unwrap_or_else(|poisoned| poisoned.into_inner()) = handle;
+    }
+
+    async fn me(&self) -> Result<Me, ClientError> {
+        self.creds.lock().await.me.clone().ok_or(ClientError::NotLoggedIn)
+    }
+
+    async fn run(self, version: [u32; 3], events: mpsc::Sender<ClientEvent>) -> Result<(), ClientError> {
+        let mut backoff = MIN_BACKOFF;
+        while !events.is_closed() {
+            let snapshot = self.creds.lock().await.clone();
+            let reason = match Socket::connect(&snapshot, version).await {
+                Ok((socket, socket_events)) => {
+                    self.set_socket(Some(socket.handle()));
+                    let outcome = self.drive(socket.handle(), socket_events, &events).await;
+                    self.set_socket(None);
+                    socket.close();
+                    let (reason, connected) = outcome?;
+                    if connected {
+                        backoff = MIN_BACKOFF;
                     }
-                    creds.me.clone()
-                };
-                tokio::spawn(upload_pre_keys_if_required(shared.clone(), socket.clone()));
-                match me {
-                    Some(me) => ClientEvent::Connected(me),
-                    None => continue,
+                    reason
                 }
+                Err(error) => error,
+            };
+            if reason.is_restart_required() {
+                info!("server requested restart");
+                continue;
             }
-            Event::Node(node) if node.tag == "notification" => {
-                if node.attr("type") == Some("encrypt") && node.attr("from") == Some(S_WHATSAPP_NET) {
-                    let count = prekeys::parse_count(&node);
-                    if count.is_some_and(|count| count < MIN_PRE_KEY_COUNT) {
-                        let (shared, socket) = (shared.clone(), socket.clone());
-                        tokio::spawn(async move { log_upload(upload_pre_keys(&shared, &socket, MIN_PRE_KEY_COUNT).await) });
+            if !reason.is_transient() {
+                return Err(reason.into());
+            }
+            warn!(%reason, ?backoff, "connection closed, reconnecting");
+            tokio::time::sleep(backoff).await;
+            backoff = (backoff * 2).min(MAX_BACKOFF);
+        }
+        Ok(())
+    }
+
+    async fn drive(
+        &self,
+        socket: SocketHandle,
+        mut socket_events: mpsc::Receiver<Event>,
+        events: &mpsc::Sender<ClientEvent>,
+    ) -> Result<(SocketError, bool), ClientError> {
+        let mut connected = false;
+        while let Some(event) = socket_events.recv().await {
+            let forwarded = match event {
+                Event::Qr(qr) => ClientEvent::Qr(qr),
+                Event::Paired(paired) => {
+                    let mut creds = self.creds.lock().await;
+                    creds.me = Some(paired.me.clone());
+                    creds.account = Some(paired.account);
+                    creds.platform = paired.platform;
+                    creds.save(&self.creds_path).await?;
+                    info!(jid = %paired.me.id, "paired");
+                    ClientEvent::Paired(paired.me)
+                }
+                Event::Connected { lid } => {
+                    connected = true;
+                    let me = {
+                        let mut creds = self.creds.lock().await;
+                        let changed =
+                            creds.me.as_mut().filter(|me| lid.is_some() && me.lid != lid).map(|me| me.lid = lid).is_some();
+                        if changed {
+                            creds.save(&self.creds_path).await?;
+                        }
+                        creds.me.clone()
+                    };
+                    tokio::spawn(self.clone().upload_pre_keys_if_required(socket.clone()));
+                    match me {
+                        Some(me) => ClientEvent::Connected(me),
+                        None => continue,
                     }
                 }
-                let me_id = shared.creds.lock().await.me.as_ref().map(|me| me.id.clone());
-                if let Err(error) = socket.send(ack_node(&node, me_id.as_deref())).await {
-                    warn!(%error, "failed to ack notification");
+                Event::Node(node) if node.tag == "message" => {
+                    let received_at = Instant::now();
+                    match self.handle_message(&socket, &node).await {
+                        Ok(Some(message)) => ClientEvent::Message { message: Box::new(message), received_at },
+                        Ok(None) => continue,
+                        Err(error) => {
+                            warn!(%error, id = node.attr("id"), from = node.attr("from"), "failed to handle message");
+                            continue;
+                        }
+                    }
                 }
-                ClientEvent::Node(node)
+                Event::Node(node) if node.tag == "notification" => {
+                    self.handle_notification(&socket, &node).await;
+                    ClientEvent::Node(node)
+                }
+                Event::Node(node) if node.tag == "receipt" => {
+                    if let Err(error) = socket.send(ack_node(&node, None)).await {
+                        warn!(%error, "failed to ack receipt");
+                    }
+                    ClientEvent::Node(node)
+                }
+                Event::Node(node) => ClientEvent::Node(node),
+                Event::Closed(reason) => return Ok((reason, connected)),
+            };
+            if events.send(forwarded).await.is_err() {
+                break;
             }
-            Event::Node(node) => ClientEvent::Node(node),
-            Event::Closed(reason) => return Ok((reason, connected)),
+        }
+        Ok((SocketError::Closed, connected))
+    }
+
+    async fn handle_notification(&self, socket: &SocketHandle, node: &Node) {
+        if node.attr("type") == Some("encrypt") && node.attr("from") == Some(S_WHATSAPP_NET) {
+            let count = prekeys::parse_count(node);
+            if count.is_some_and(|count| count < MIN_PRE_KEY_COUNT) {
+                let (client, socket) = (self.clone(), socket.clone());
+                tokio::spawn(async move { log_upload(client.upload_pre_keys(&socket, MIN_PRE_KEY_COUNT).await) });
+            }
+        }
+        let me_id = self.creds.lock().await.me.as_ref().map(|me| me.id.clone());
+        if let Err(error) = socket.send(ack_node(node, me_id.as_deref())).await {
+            warn!(%error, "failed to ack notification");
+        }
+    }
+
+    async fn handle_message(&self, socket: &SocketHandle, node: &Node) -> Result<Option<IncomingMessage>, ClientError> {
+        let me = self.me().await?;
+        let Some(envelope) = message::envelope(node, &me) else {
+            warn!(attrs = ?node.attrs, "unsupported message envelope");
+            return Ok(None);
         };
-        if events.send(forwarded).await.is_err() {
-            break;
+        let category = node.attr("category");
+        let mut decoded: Option<Message> = None;
+        let mut failure = None;
+        for child in node.children() {
+            let Some(payload) = child.content_bytes() else { continue };
+            let result = match (child.tag.as_str(), child.attr("type")) {
+                ("plaintext", _) => Message::decode(payload).map_err(|error| ClientError::Plaintext(error.into())),
+                ("enc", Some(kind @ ("pkmsg" | "msg"))) => self
+                    .decrypt(&envelope.author, kind, payload)
+                    .await
+                    .and_then(|plaintext| Ok(message::decode_plaintext(&plaintext)?)),
+                ("enc", kind) => Err(ClientError::UnsupportedEncryption(kind.unwrap_or_default().to_owned())),
+                _ => continue,
+            };
+            match result {
+                Ok(message) => {
+                    let mut merged = decoded.take().unwrap_or_default();
+                    merged.merge(message.encode_to_vec().as_slice()).map_err(|error| ClientError::Plaintext(error.into()))?;
+                    decoded = Some(merged);
+                }
+                Err(error) => failure = Some(error),
+            }
+        }
+        let Some(decoded) = decoded.filter(|_| failure.is_none() || category == Some("peer")) else {
+            return Err(failure.unwrap_or(ClientError::UnsupportedEncryption("none".into())));
+        };
+        if let Some(error) = failure {
+            warn!(%error, id = %envelope.id, "peer message partially failed to decrypt");
+        }
+        if category == Some("peer") {
+            self.store.set(PEER_MESSAGE_KIND, vec![(envelope.id.clone(), Some(decoded.encode_to_vec()))]).await?;
+        }
+        socket.send(message::receipt(&envelope, category)).await?;
+        Ok(Some(IncomingMessage {
+            id: envelope.id,
+            chat: envelope.chat,
+            sender: envelope.author,
+            from_me: envelope.from_me,
+            category: category.map(str::to_owned),
+            push_name: node.attr("notify").map(str::to_owned),
+            timestamp: node.attr("t").and_then(|value| value.parse().ok()).unwrap_or_default(),
+            offline: node.attr("offline").is_some(),
+            message: decoded,
+        }))
+    }
+
+    async fn local_keys(&self) -> (KeyPair, u32, KeyPair) {
+        let creds = self.creds.lock().await;
+        (creds.signed_identity_key.clone(), u32::from(creds.registration_id), creds.signed_pre_key.key_pair.clone())
+    }
+
+    async fn load_record(&self, address: &str) -> Result<Option<SessionRecord>, ClientError> {
+        match self.store.get(SESSION_KIND, vec![address.to_owned()]).await?.remove(address) {
+            Some(bytes) => Ok(Some(serde_json::from_slice(&bytes)?)),
+            None => Ok(None),
         }
     }
-    Ok((SocketError::Closed, connected))
-}
 
-async fn upload_pre_keys_if_required(shared: Shared, socket: SocketHandle) {
-    let server_count = match socket.query(prekeys::count_query()).await.map(|response| prekeys::parse_count(&response)) {
-        Ok(Some(count)) => count,
-        Ok(None) => return warn!("pre-key count response has no count"),
-        Err(error) => return warn!(%error, "failed to query pre-key count"),
-    };
-    let count = if server_count == 0 { INITIAL_PRE_KEY_COUNT } else { MIN_PRE_KEY_COUNT };
-    let current_id = shared.creds.lock().await.next_pre_key_id.saturating_sub(1);
-    let current_missing = match current_id {
-        0 => false,
-        id => match shared.store.get(prekeys::STORE_KIND, vec![id.to_string()]).await {
-            Ok(found) => found.is_empty(),
-            Err(error) => return warn!(%error, "failed to read pre-key store"),
-        },
-    };
-    info!(server_count, current_id, current_missing, "pre-key status");
-    if server_count <= count || current_missing {
-        log_upload(upload_pre_keys(&shared, &socket, count).await);
+    async fn store_record(&self, address: &str, record: &SessionRecord) -> Result<(), ClientError> {
+        Ok(self.store.set(SESSION_KIND, vec![(address.to_owned(), Some(serde_json::to_vec(record)?))]).await?)
+    }
+
+    async fn save_identity(&self, address: &str, identity: &[u8; 32]) -> Result<(), ClientError> {
+        let existing = self.store.get(IDENTITY_KIND, vec![address.to_owned()]).await?.remove(address);
+        if existing.as_deref() == Some(identity.as_slice()) {
+            return Ok(());
+        }
+        if existing.is_some() {
+            info!(address, "identity key changed, resetting session");
+            self.store.set(SESSION_KIND, vec![(address.to_owned(), None)]).await?;
+        }
+        Ok(self.store.set(IDENTITY_KIND, vec![(address.to_owned(), Some(identity.to_vec()))]).await?)
+    }
+
+    async fn decrypt(&self, author: &str, kind: &str, ciphertext: &[u8]) -> Result<Vec<u8>, ClientError> {
+        let address = signal::address(author).ok_or_else(|| ClientError::InvalidJid(author.to_owned()))?;
+        let (identity, registration_id, signed_pre_key) = self.local_keys().await;
+        let local = LocalIdentity { identity: &identity, registration_id, signed_pre_key: &signed_pre_key };
+        let _guard = self.signal_lock.lock().await;
+        let decrypted = if kind == "pkmsg" {
+            self.save_identity(&address, &signal::pre_key_message_identity(ciphertext)?).await?;
+            let pre_key = match signal::pre_key_id(ciphertext)? {
+                Some(id) => self.store.get(prekeys::STORE_KIND, vec![id.to_string()]).await?.remove(&id.to_string()),
+                None => None,
+            };
+            let pre_key = pre_key.map(|bytes| serde_json::from_slice::<KeyPair>(&bytes)).transpose()?;
+            let mut record = self.load_record(&address).await?.unwrap_or_default();
+            let decrypted = record.decrypt_pre_key_message(ciphertext, &local, pre_key.as_ref())?;
+            self.store_record(&address, &record).await?;
+            if let Some(id) = decrypted.consumed_pre_key {
+                self.store.set(prekeys::STORE_KIND, vec![(id.to_string(), None)]).await?;
+            }
+            decrypted
+        } else {
+            let mut record = self.load_record(&address).await?.ok_or(SignalError::NoSession)?;
+            let decrypted = record.decrypt_message(ciphertext, &local)?;
+            self.store_record(&address, &record).await?;
+            decrypted
+        };
+        debug!(address, kind, "decrypted");
+        Ok(decrypted.plaintext)
+    }
+
+    pub async fn ping(&self) -> Result<Duration, ClientError> {
+        let socket = self.socket()?;
+        let started = Instant::now();
+        socket
+            .query(Node::new(
+                "iq",
+                &[("to", S_WHATSAPP_NET), ("type", "get"), ("xmlns", "w:p")],
+                Content::Nodes(vec![Node::new("ping", &[], Content::None)]),
+            ))
+            .await?;
+        Ok(started.elapsed())
+    }
+
+    pub async fn send_text(&self, chat: &str, text: &str, quoted: Option<&IncomingMessage>) -> Result<String, ClientError> {
+        let me = self.me().await?;
+        let message = message::text_message(text, quoted, &me);
+        let id = message::generate_message_id(&me.id);
+        self.relay(chat, &message, &id, &me).await?;
+        Ok(id)
+    }
+
+    async fn relay(&self, chat: &str, message: &Message, id: &str, me: &Me) -> Result<(), ClientError> {
+        let socket = self.socket()?;
+        let chat_parts = jid::parse(chat).ok_or_else(|| ClientError::InvalidJid(chat.to_owned()))?;
+        if chat_parts.server == "g.us" {
+            return Err(ClientError::UnsupportedEncryption("group sending".into()));
+        }
+        let own_pn = message::user_of(&me.id).ok_or_else(|| ClientError::InvalidJid(me.id.clone()))?;
+        let own_lid = me.lid.as_deref().and_then(message::user_of);
+        let sender_identity = match (&own_lid, chat_parts.server == "lid") {
+            (Some(lid), true) => format!("{lid}@lid"),
+            _ => format!("{own_pn}@s.whatsapp.net"),
+        };
+        let devices = usync_devices(&socket, &[sender_identity, jid::format(chat_parts.user, chat_parts.server, None)]).await?;
+        let recipients: Vec<(String, bool)> = devices
+            .into_iter()
+            .filter(|device| *device != me.id && Some(device.as_str()) != me.lid.as_deref())
+            .map(|device| {
+                let user = message::user_of(&device).unwrap_or_default();
+                let own = user == own_pn || own_lid.as_deref() == Some(user.as_str());
+                (device, own)
+            })
+            .collect();
+        self.assert_sessions(&socket, recipients.iter().map(|(device, _)| device.as_str())).await?;
+
+        let own_message = message::device_sent(chat, message);
+        let (identity, registration_id, signed_pre_key) = self.local_keys().await;
+        let local = LocalIdentity { identity: &identity, registration_id, signed_pre_key: &signed_pre_key };
+        let mut participants = Vec::with_capacity(recipients.len());
+        let mut include_identity = false;
+        {
+            let _guard = self.signal_lock.lock().await;
+            for (device, own) in &recipients {
+                let plaintext = message::pad(&if *own { &own_message } else { message }.encode_to_vec());
+                match self.encrypt_for(device, &plaintext, &local).await {
+                    Ok(ciphertext) => {
+                        include_identity |= matches!(ciphertext, signal::Ciphertext::PreKey(_));
+                        participants.push(Node::new(
+                            "to",
+                            &[("jid", device)],
+                            Content::Nodes(vec![Node::new(
+                                "enc",
+                                &[("v", "2"), ("type", ciphertext.kind())],
+                                Content::Bytes(ciphertext.bytes().to_vec()),
+                            )]),
+                        ));
+                    }
+                    Err(error) => warn!(%error, device, "failed to encrypt for device"),
+                }
+            }
+        }
+        if participants.is_empty() {
+            return Err(ClientError::NoRecipients);
+        }
+        let mut content = vec![Node::new("participants", &[], Content::Nodes(participants))];
+        if include_identity && let Some(account) = self.creds.lock().await.account.clone() {
+            content.push(Node::new("device-identity", &[], Content::Bytes(account)));
+        }
+        socket.send(Node::new("message", &[("id", id), ("to", chat), ("type", "text")], Content::Nodes(content))).await?;
+        debug!(id, chat, devices = recipients.len(), "message relayed");
+        Ok(())
+    }
+
+    async fn encrypt_for(&self, device: &str, plaintext: &[u8], local: &LocalIdentity<'_>) -> Result<signal::Ciphertext, ClientError> {
+        let address = signal::address(device).ok_or_else(|| ClientError::InvalidJid(device.to_owned()))?;
+        let mut record = self.load_record(&address).await?.ok_or(SignalError::NoSession)?;
+        let ciphertext = record.encrypt(plaintext, local)?;
+        self.store_record(&address, &record).await?;
+        Ok(ciphertext)
+    }
+
+    async fn assert_sessions<'a>(&self, socket: &SocketHandle, devices: impl Iterator<Item = &'a str>) -> Result<(), ClientError> {
+        let mut missing = Vec::new();
+        for device in devices {
+            let address = signal::address(device).ok_or_else(|| ClientError::InvalidJid(device.to_owned()))?;
+            if !self.load_record(&address).await?.is_some_and(|record| record.has_open_session()) {
+                missing.push(device.to_owned());
+            }
+        }
+        if missing.is_empty() {
+            return Ok(());
+        }
+        let users = missing.iter().map(|device| Node::new("user", &[("jid", device)], Content::None)).collect();
+        let response = socket
+            .query(Node::new(
+                "iq",
+                &[("xmlns", "encrypt"), ("type", "get"), ("to", S_WHATSAPP_NET)],
+                Content::Nodes(vec![Node::new("key", &[], Content::Nodes(users))]),
+            ))
+            .await?;
+        let (identity, registration_id, signed_pre_key) = self.local_keys().await;
+        let local = LocalIdentity { identity: &identity, registration_id, signed_pre_key: &signed_pre_key };
+        let _guard = self.signal_lock.lock().await;
+        for user in response.child("list").map(Node::children).unwrap_or_default() {
+            let Some(device) = user.attr("jid") else { continue };
+            let bundle = match parse_bundle(user) {
+                Some(bundle) => bundle,
+                None => {
+                    warn!(device, "missing or invalid pre-key bundle");
+                    continue;
+                }
+            };
+            let Some(address) = signal::address(device) else { continue };
+            let mut record = self.load_record(&address).await?.unwrap_or_default();
+            match record.init_outgoing(&bundle, &local) {
+                Ok(()) => {
+                    self.save_identity(&address, &bundle.identity_key).await?;
+                    self.store_record(&address, &record).await?;
+                }
+                Err(error) => warn!(%error, device, "failed to build session"),
+            }
+        }
+        Ok(())
+    }
+
+    async fn upload_pre_keys_if_required(self, socket: SocketHandle) {
+        let server_count = match socket.query(prekeys::count_query()).await.map(|response| prekeys::parse_count(&response)) {
+            Ok(Some(count)) => count,
+            Ok(None) => return warn!("pre-key count response has no count"),
+            Err(error) => return warn!(%error, "failed to query pre-key count"),
+        };
+        let count = if server_count == 0 { INITIAL_PRE_KEY_COUNT } else { MIN_PRE_KEY_COUNT };
+        let current_id = self.creds.lock().await.next_pre_key_id.saturating_sub(1);
+        let current_missing = match current_id {
+            0 => false,
+            id => match self.store.get(prekeys::STORE_KIND, vec![id.to_string()]).await {
+                Ok(found) => found.is_empty(),
+                Err(error) => return warn!(%error, "failed to read pre-key store"),
+            },
+        };
+        info!(server_count, current_id, current_missing, "pre-key status");
+        if server_count <= count || current_missing {
+            log_upload(self.upload_pre_keys(&socket, count).await);
+        }
+    }
+
+    async fn upload_pre_keys(&self, socket: &SocketHandle, count: u32) -> Result<usize, ClientError> {
+        let _upload = self.upload_lock.lock().await;
+        let node = {
+            let mut creds = self.creds.lock().await;
+            let plan = prekeys::plan(&creds, count);
+            let new_entries = plan
+                .new_keys
+                .iter()
+                .map(|(id, key_pair)| Ok((id.to_string(), Some(serde_json::to_vec(key_pair)?))))
+                .collect::<Result<Vec<_>, serde_json::Error>>()?;
+            self.store.set(prekeys::STORE_KIND, new_entries).await?;
+            creds.next_pre_key_id = plan.next_pre_key_id;
+            creds.first_unuploaded_pre_key_id = plan.first_unuploaded_pre_key_id;
+            creds.save(&self.creds_path).await?;
+
+            let found = self.store.get(prekeys::STORE_KIND, plan.upload_range.clone().map(|id| id.to_string()).collect()).await?;
+            let mut pre_keys = Vec::with_capacity(found.len());
+            for id in plan.upload_range {
+                if let Some(bytes) = found.get(&id.to_string()) {
+                    pre_keys.push((id, serde_json::from_slice::<KeyPair>(bytes)?));
+                }
+            }
+            prekeys::upload_node(&creds, &pre_keys)
+        };
+        let uploaded = node.child("list").map_or(0, |list| list.children().len());
+        let mut attempt = 0;
+        loop {
+            match socket.query(node.clone()).await {
+                Ok(_) => return Ok(uploaded),
+                Err(error) if attempt < UPLOAD_RETRIES && error.is_transient() => {
+                    let delay = MIN_BACKOFF * 2u32.pow(attempt);
+                    warn!(%error, ?delay, "pre-key upload failed, retrying");
+                    tokio::time::sleep(delay).await;
+                    attempt += 1;
+                }
+                Err(error) => return Err(error.into()),
+            }
+        }
     }
 }
 
@@ -169,44 +529,77 @@ fn log_upload(result: Result<usize, ClientError>) {
     }
 }
 
-async fn upload_pre_keys(shared: &Shared, socket: &SocketHandle, count: u32) -> Result<usize, ClientError> {
-    let _upload = shared.upload_lock.lock().await;
-    let node = {
-        let mut creds = shared.creds.lock().await;
-        let plan = prekeys::plan(&creds, count);
-        let new_entries = plan
-            .new_keys
-            .iter()
-            .map(|(id, key_pair)| Ok((id.to_string(), Some(serde_json::to_vec(key_pair)?))))
-            .collect::<Result<Vec<_>, serde_json::Error>>()?;
-        shared.store.set(prekeys::STORE_KIND, new_entries).await?;
-        creds.next_pre_key_id = plan.next_pre_key_id;
-        creds.first_unuploaded_pre_key_id = plan.first_unuploaded_pre_key_id;
-        creds.save(&shared.creds_path).await?;
+async fn usync_devices(socket: &SocketHandle, users: &[String]) -> Result<Vec<String>, ClientError> {
+    let sid: String = crypto::random_bytes::<8>().iter().map(|byte| format!("{byte:02x}")).collect();
+    let list = users.iter().map(|user| Node::new("user", &[("jid", user)], Content::None)).collect();
+    let response = socket
+        .query(Node::new(
+            "iq",
+            &[("to", S_WHATSAPP_NET), ("type", "get"), ("xmlns", "usync")],
+            Content::Nodes(vec![Node::new(
+                "usync",
+                &[("context", "message"), ("mode", "query"), ("sid", &sid), ("last", "true"), ("index", "0")],
+                Content::Nodes(vec![
+                    Node::new(
+                        "query",
+                        &[],
+                        Content::Nodes(vec![
+                            Node::new("devices", &[("version", "2")], Content::None),
+                            Node::new("lid", &[], Content::None),
+                        ]),
+                    ),
+                    Node::new("list", &[], Content::Nodes(list)),
+                ]),
+            )]),
+        ))
+        .await?;
+    Ok(parse_usync_devices(&response))
+}
 
-        let found = shared.store.get(prekeys::STORE_KIND, plan.upload_range.clone().map(|id| id.to_string()).collect()).await?;
-        let mut pre_keys = Vec::with_capacity(found.len());
-        for id in plan.upload_range {
-            if let Some(bytes) = found.get(&id.to_string()) {
-                pre_keys.push((id, serde_json::from_slice::<KeyPair>(bytes)?));
+fn parse_usync_devices(response: &Node) -> Vec<String> {
+    let mut devices = Vec::new();
+    let users = response.child("usync").and_then(|usync| usync.child("list")).map(Node::children).unwrap_or_default();
+    for user in users {
+        let Some(parts) = user.attr("jid").and_then(jid::parse) else { continue };
+        let Some(device_list) = user.child("devices").and_then(|node| node.child("device-list")) else { continue };
+        for device in device_list.children().iter().filter(|device| device.tag == "device") {
+            let Some(id) = device.attr("id").and_then(|id| id.parse::<u32>().ok()) else { continue };
+            if id != 0 && device.attr("key-index").is_none() {
+                continue;
             }
-        }
-        prekeys::upload_node(&creds, &pre_keys)
-    };
-    let uploaded = node.child("list").map_or(0, |list| list.children().len());
-    let mut attempt = 0;
-    loop {
-        match socket.query(node.clone()).await {
-            Ok(_) => return Ok(uploaded),
-            Err(error) if attempt < UPLOAD_RETRIES && error.is_transient() => {
-                let delay = MIN_BACKOFF * 2u32.pow(attempt);
-                warn!(%error, ?delay, "pre-key upload failed, retrying");
-                tokio::time::sleep(delay).await;
-                attempt += 1;
-            }
-            Err(error) => return Err(error.into()),
+            let server = match (device.attr("is_hosted") == Some("true"), parts.server) {
+                (true, "lid") => "hosted.lid",
+                (true, _) => "hosted",
+                (false, server) => server,
+            };
+            devices.push(jid::format(parts.user, server, Some(id)));
         }
     }
+    devices
+}
+
+fn child_uint(node: &Node, tag: &str) -> Option<u32> {
+    let bytes = node.child(tag)?.content_bytes()?;
+    (bytes.len() <= 4).then(|| bytes.iter().fold(0u32, |value, byte| (value << 8) | u32::from(*byte)))
+}
+
+fn child_key(node: &Node, tag: &str) -> Option<[u8; 32]> {
+    signal::raw_key(node.child(tag)?.content_bytes()?).ok()
+}
+
+fn parse_bundle(user: &Node) -> Option<PreKeyBundle> {
+    if user.child("error").is_some() {
+        return None;
+    }
+    let signed = user.child("skey")?;
+    Some(PreKeyBundle {
+        registration_id: child_uint(user, "registration")?,
+        identity_key: child_key(user, "identity")?,
+        signed_pre_key_id: child_uint(signed, "id")?,
+        signed_pre_key: child_key(signed, "value")?,
+        signed_pre_key_signature: signed.child("signature")?.content_bytes()?.to_vec(),
+        pre_key: user.child("key").and_then(|key| Some((child_uint(key, "id")?, child_key(key, "value")?))),
+    })
 }
 
 pub fn ack_node(node: &Node, me_id: Option<&str>) -> Node {
@@ -247,5 +640,59 @@ mod tests {
 
         let message = Node::new("message", &[("from", "1@lid"), ("id", "7"), ("participant", "2@lid")], Content::None);
         assert_eq!(ack_node(&message, Some("62812:3@s.whatsapp.net")).attr("from"), Some("62812:3@s.whatsapp.net"));
+    }
+
+    #[test]
+    fn usync_and_bundle_parsing() {
+        let device = |id: &str, key_index: Option<&str>| {
+            let mut attrs = vec![("id", id)];
+            if let Some(key_index) = key_index {
+                attrs.push(("key-index", key_index));
+            }
+            Node::new("device", &attrs, Content::None)
+        };
+        let user = Node::new(
+            "user",
+            &[("jid", "111@lid")],
+            Content::Nodes(vec![Node::new(
+                "devices",
+                &[],
+                Content::Nodes(vec![Node::new(
+                    "device-list",
+                    &[],
+                    Content::Nodes(vec![device("0", None), device("5", Some("2")), device("7", None)]),
+                )]),
+            )]),
+        );
+        let response = Node::new(
+            "iq",
+            &[("type", "result")],
+            Content::Nodes(vec![Node::new("usync", &[], Content::Nodes(vec![Node::new("list", &[], Content::Nodes(vec![user]))]))]),
+        );
+        assert_eq!(parse_usync_devices(&response), ["111@lid", "111:5@lid"]);
+
+        let identity = KeyPair::generate();
+        let signed = KeyPair::generate();
+        let bytes = |value: Vec<u8>| Content::Bytes(value);
+        let user = Node::new(
+            "user",
+            &[("jid", "111:5@lid")],
+            Content::Nodes(vec![
+                Node::new("registration", &[], bytes(vec![0, 0, 1, 2])),
+                Node::new("identity", &[], bytes(identity.public.to_vec())),
+                Node::new(
+                    "skey",
+                    &[],
+                    Content::Nodes(vec![
+                        Node::new("id", &[], bytes(vec![0, 0, 9])),
+                        Node::new("value", &[], bytes(signed.public.to_vec())),
+                        Node::new("signature", &[], bytes(vec![7; 64])),
+                    ]),
+                ),
+            ]),
+        );
+        let bundle = parse_bundle(&user).unwrap();
+        assert_eq!((bundle.registration_id, bundle.signed_pre_key_id, bundle.pre_key), (258, 9, None));
+        assert_eq!(bundle.identity_key, identity.public);
     }
 }

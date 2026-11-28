@@ -1,0 +1,225 @@
+use std::time::{SystemTime, UNIX_EPOCH};
+
+use prost::Message as _;
+
+use crate::auth::Me;
+use crate::binary::jid;
+use crate::binary::{Content, Node};
+use crate::crypto;
+use crate::proto::message::{DeviceSentMessage, ExtendedTextMessage};
+use crate::proto::{ContextInfo, Message};
+
+#[derive(Debug, Clone)]
+pub struct IncomingMessage {
+    pub id: String,
+    pub chat: String,
+    pub sender: String,
+    pub from_me: bool,
+    pub category: Option<String>,
+    pub push_name: Option<String>,
+    pub timestamp: u64,
+    pub offline: bool,
+    pub message: Message,
+}
+
+impl IncomingMessage {
+    pub fn text(&self) -> Option<&str> {
+        self.message
+            .conversation
+            .as_deref()
+            .or_else(|| self.message.extended_text_message.as_ref().and_then(|extended| extended.text.as_deref()))
+    }
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Envelope {
+    pub id: String,
+    pub chat: String,
+    pub author: String,
+    pub from_me: bool,
+    pub is_group: bool,
+}
+
+pub fn envelope(node: &Node, me: &Me) -> Option<Envelope> {
+    let id = node.attr("id")?.to_owned();
+    let from = node.attr("from")?;
+    let server = jid::parse(from)?.server;
+    let is_group = server == "g.us";
+    let author = if is_group || server == "broadcast" { node.attr("participant")? } else { from };
+    let from_me = is_me(author, me);
+    let chat = match node.attr("recipient") {
+        Some(recipient) if !is_group && from_me => recipient,
+        _ => from,
+    };
+    Some(Envelope { id, chat: chat.to_owned(), author: author.to_owned(), from_me, is_group })
+}
+
+pub fn is_me(candidate: &str, me: &Me) -> bool {
+    let Some(candidate) = jid::parse(candidate) else {
+        return false;
+    };
+    [Some(me.id.as_str()), me.lid.as_deref()]
+        .into_iter()
+        .flatten()
+        .filter_map(jid::parse)
+        .any(|own| own.user == candidate.user && own.server == candidate.server)
+}
+
+pub fn user_of(jid_text: &str) -> Option<String> {
+    jid::parse(jid_text).map(|parts| parts.user.to_owned())
+}
+
+pub fn pad(message: &[u8]) -> Vec<u8> {
+    let length = usize::from(crypto::random_bytes::<1>()[0] & 0x0f) + 1;
+    let mut padded = message.to_vec();
+    padded.resize(message.len() + length, u8::try_from(length).expect("pad length fits in a byte"));
+    padded
+}
+
+pub fn unpad(message: &[u8]) -> Option<&[u8]> {
+    let length = usize::from(*message.last()?);
+    message.get(..message.len().checked_sub(length)?)
+}
+
+#[derive(Debug, thiserror::Error)]
+pub enum PlaintextError {
+    #[error("invalid message padding")]
+    Padding,
+    #[error("protobuf: {0}")]
+    Proto(#[from] prost::DecodeError),
+}
+
+pub fn decode_plaintext(plaintext: &[u8]) -> Result<Message, PlaintextError> {
+    let unpadded = unpad(plaintext).ok_or(PlaintextError::Padding)?;
+    let message = Message::decode(unpadded)?;
+    Ok(match message.device_sent_message {
+        Some(sent) => sent.message.map_or_else(Message::default, |inner| *inner),
+        None => message,
+    })
+}
+
+pub fn generate_message_id(me_id: &str) -> String {
+    let seconds = SystemTime::now().duration_since(UNIX_EPOCH).map_or(0, |elapsed| elapsed.as_secs());
+    let mut data = [0u8; 44];
+    data[..8].copy_from_slice(&seconds.to_be_bytes());
+    if let Some(user) = user_of(me_id) {
+        let tagged = format!("{user}@c.us");
+        let length = tagged.len().min(20);
+        data[8..8 + length].copy_from_slice(&tagged.as_bytes()[..length]);
+    }
+    data[28..].copy_from_slice(&crypto::random_bytes::<16>());
+    let digest = crypto::sha256(&[&data]);
+    let hex: String = digest.iter().map(|byte| format!("{byte:02X}")).collect();
+    format!("3EB0{}", &hex[..18])
+}
+
+pub fn text_message(text: &str, quoted: Option<&IncomingMessage>, me: &Me) -> Message {
+    match quoted {
+        None => Message { conversation: Some(text.to_owned()), ..Default::default() },
+        Some(quoted) => {
+            let mut quoted_message = quoted.message.clone();
+            if let Some(extended) = quoted_message.extended_text_message.as_mut() {
+                extended.context_info = None;
+            }
+            let participant = if quoted.from_me { me.id.clone() } else { quoted.sender.clone() };
+            Message {
+                extended_text_message: Some(Box::new(ExtendedTextMessage {
+                    text: Some(text.to_owned()),
+                    context_info: Some(Box::new(ContextInfo {
+                        stanza_id: Some(quoted.id.clone()),
+                        participant: Some(participant),
+                        quoted_message: Some(Box::new(quoted_message)),
+                        ..Default::default()
+                    })),
+                    ..Default::default()
+                })),
+                ..Default::default()
+            }
+        }
+    }
+}
+
+pub fn device_sent(destination: &str, message: &Message) -> Message {
+    Message {
+        device_sent_message: Some(Box::new(DeviceSentMessage {
+            destination_jid: Some(destination.to_owned()),
+            message: Some(Box::new(message.clone())),
+            ..Default::default()
+        })),
+        message_context_info: message.message_context_info.clone(),
+        ..Default::default()
+    }
+}
+
+pub fn receipt(envelope: &Envelope, category: Option<&str>) -> Node {
+    let id = envelope.id.as_str();
+    if category == Some("peer") {
+        return Node::new("receipt", &[("id", id), ("to", &envelope.chat), ("type", "peer_msg")], Content::None);
+    }
+    if envelope.from_me {
+        if envelope.is_group {
+            return Node::new(
+                "receipt",
+                &[("id", id), ("to", &envelope.chat), ("participant", &envelope.author), ("type", "sender")],
+                Content::None,
+            );
+        }
+        return Node::new(
+            "receipt",
+            &[("id", id), ("recipient", &envelope.chat), ("to", &envelope.author), ("type", "sender")],
+            Content::None,
+        );
+    }
+    if envelope.is_group {
+        return Node::new(
+            "receipt",
+            &[("id", id), ("to", &envelope.chat), ("participant", &envelope.author), ("type", "inactive")],
+            Content::None,
+        );
+    }
+    Node::new("receipt", &[("id", id), ("to", &envelope.chat), ("type", "inactive")], Content::None)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn me() -> Me {
+        Me { id: "6281200000000:82@s.whatsapp.net".into(), lid: Some("100000000000001:82@lid".into()), name: None }
+    }
+
+    #[test]
+    fn envelope_resolves_chat_author_and_sender() {
+        let dm = Node::new("message", &[("id", "A"), ("from", "111@lid"), ("t", "1")], Content::None);
+        let parsed = envelope(&dm, &me()).unwrap();
+        assert_eq!((parsed.chat.as_str(), parsed.author.as_str(), parsed.from_me), ("111@lid", "111@lid", false));
+
+        let own = Node::new("message", &[("id", "B"), ("from", "100000000000001@lid"), ("recipient", "111@lid")], Content::None);
+        let parsed = envelope(&own, &me()).unwrap();
+        assert_eq!((parsed.chat.as_str(), parsed.from_me), ("111@lid", true));
+
+        let group = Node::new("message", &[("id", "C"), ("from", "1203@g.us"), ("participant", "222@lid")], Content::None);
+        let parsed = envelope(&group, &me()).unwrap();
+        assert_eq!((parsed.chat.as_str(), parsed.author.as_str(), parsed.is_group), ("1203@g.us", "222@lid", true));
+        assert_eq!(receipt(&parsed, None).attr("participant"), Some("222@lid"));
+    }
+
+    #[test]
+    fn padding_roundtrip_and_message_id_shape() {
+        for _ in 0..64 {
+            let padded = pad(b"hello");
+            assert!((6..=21).contains(&padded.len()));
+            assert_eq!(unpad(&padded), Some(&b"hello"[..]));
+        }
+        assert_eq!(unpad(&[5]), None);
+        let id = generate_message_id(&me().id);
+        assert!(id.starts_with("3EB0") && id.len() == 22 && id.chars().all(|c| c.is_ascii_hexdigit()));
+    }
+
+    #[test]
+    fn device_sent_wrapper_is_unwrapped_on_decode() {
+        let inner = Message { conversation: Some(".resp".into()), ..Default::default() };
+        let wrapped = device_sent("111@lid", &inner).encode_to_vec();
+        assert_eq!(decode_plaintext(&pad(&wrapped)).unwrap().conversation.as_deref(), Some(".resp"));
+    }
+}
