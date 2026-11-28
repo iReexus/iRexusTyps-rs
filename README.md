@@ -29,8 +29,7 @@ top of audited primitives (curve25519-dalek, RustCrypto AES-GCM/HKDF/SHA-2, rust
 | History sync download and inflate, app state sync key storage, hist_sync receipt | done | live: 78 + 17 conversations |
 | Media upload (media_conn, host fallback, conn refresh), image/video/audio/document/sticker messages | done | live: `.echo` image delivered and read |
 | App state sync: snapshots, patches, external mutations, LTHash and MAC verification | done | Baileys `encodeSyncdPatch` + whatsapp-rust-bridge LTHash vectors; live: 5 collections, 1244 mutations, all MACs verified |
-| Bot feature port (28 commands and services) | next | |
-| Media upload/download, app state sync | planned | |
+| Group management API, group events, mentions, message revoke | next | |
 
 The example bot answers only `.resp` (respond time, WA server ping, CPU and RAM). Every other
 message is decrypted, receipted and logged without a reply. Decrypted peer messages from the primary phone
