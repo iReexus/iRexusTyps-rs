@@ -69,9 +69,11 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
                 println!("app state {collection}: {} mutations {kinds:?}", mutations.len());
             }
             ClientEvent::Node(node) => println!("node <{}> {:?}", node.tag, node.attrs),
+            ClientEvent::Call(call) => println!("call {} from {} ({})", call.id, call.from, call.status),
             ClientEvent::GroupParticipants(event) => {
                 println!("group {} {:?}: {} participants", event.group, event.action, event.participants.len())
             }
+            _ => {}
         }
     }
     task.await??;

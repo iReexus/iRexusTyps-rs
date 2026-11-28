@@ -1,8 +1,8 @@
-use std::collections::{BTreeSet, HashMap};
+use std::collections::{BTreeMap, BTreeSet, HashMap};
 use std::io;
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
-use std::time::{Duration, Instant};
+use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
 use base64::Engine;
 use base64::engine::general_purpose::STANDARD;
@@ -19,7 +19,7 @@ use crate::group::{self, SenderKeyRecord};
 use crate::groups;
 use crate::history;
 use crate::media::{self, MediaConn, MediaError};
-use crate::message::{self, IncomingMessage, OutgoingMedia};
+use crate::message::{self, IncomingMessage, MediaExtras, OutgoingMedia};
 use crate::prekeys::{self, INITIAL_PRE_KEY_COUNT, MIN_PRE_KEY_COUNT};
 use crate::appstate;
 use crate::proto::message::AppStateSyncKeyData;
@@ -38,6 +38,8 @@ const SENDER_KEY_KIND: &str = "sender-key";
 const SENDER_KEY_MEMORY_KIND: &str = "sender-key-memory";
 const APP_STATE_KEY_KIND: &str = "app-state-sync-key";
 const APP_STATE_VERSION_KIND: &str = "app-state-sync-version";
+const LID_TO_PN_KIND: &str = "lid-to-pn";
+const PN_TO_LID_KIND: &str = "pn-to-lid";
 const MAX_APP_STATE_ROUNDS: u32 = 16;
 const HTTP_TIMEOUT: Duration = Duration::from_secs(120);
 const MAX_RETRIES: u32 = 5;
@@ -74,6 +76,7 @@ pub enum ClientError {
 }
 
 #[derive(Debug)]
+#[non_exhaustive]
 pub enum ClientEvent {
     Qr(String),
     Paired(Me),
@@ -82,7 +85,26 @@ pub enum ClientEvent {
     HistorySync(Box<HistorySync>),
     AppState(Vec<appstate::Mutation>),
     GroupParticipants(groups::GroupParticipantsEvent),
+    Call(CallEvent),
     Node(Node),
+}
+
+#[derive(Debug, Clone)]
+pub struct CallEvent {
+    pub id: String,
+    pub from: String,
+    pub chat: String,
+    pub status: String,
+    pub is_video: bool,
+    pub is_group: bool,
+    pub offline: bool,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum ChatState {
+    Composing,
+    Recording,
+    Paused,
 }
 
 #[derive(Clone)]
@@ -229,6 +251,15 @@ impl Client {
                     }
                     ClientEvent::Node(node)
                 }
+                Event::Node(node) if node.tag == "call" => {
+                    if let Err(error) = socket.send(ack_node(&node, None)).await {
+                        warn!(%error, "failed to ack call");
+                    }
+                    match parse_call(&node) {
+                        Some(call) => ClientEvent::Call(call),
+                        None => ClientEvent::Node(node),
+                    }
+                }
                 Event::Node(node) if node.tag == "receipt" => {
                     if let Err(error) = socket.send(ack_node(&node, None)).await {
                         warn!(%error, "failed to ack receipt");
@@ -306,6 +337,7 @@ impl Client {
                 Err(error) => failure = Some(error),
             }
         }
+        self.store_addressing_mappings(node).await;
         let retry_key = format!("{}:{}", envelope.id, node.attr("participant").unwrap_or_default());
         let Some(decoded) = decoded.filter(|_| failure.is_none() || category == Some("peer")) else {
             let error = failure.unwrap_or(ClientError::UnsupportedEncryption("none".into()));
@@ -481,6 +513,7 @@ impl Client {
                 match self.apply_collection(name, collection, &mut state, &keys).await {
                     Ok(mutations) => {
                         self.store_app_state(name, &state).await?;
+                        self.apply_own_settings(&mutations).await?;
                         info!(collection = name, version = state.version, mutations = mutations.len(), "app state synced");
                         if !mutations.is_empty() {
                             let _ = self.events.send(ClientEvent::AppState(mutations)).await;
@@ -547,6 +580,181 @@ impl Client {
             }
         }
         Ok(mutations)
+    }
+
+    async fn apply_own_settings(&self, mutations: &[appstate::Mutation]) -> Result<(), ClientError> {
+        let push_name = mutations.iter().rev().find_map(|mutation| {
+            mutation.action.as_ref()?.push_name_setting.as_ref()?.name.clone().filter(|name| !name.is_empty())
+        });
+        if let Some(name) = push_name {
+            let mut creds = self.creds.lock().await;
+            if let Some(me) = creds.me.as_mut().filter(|me| me.name.as_deref() != Some(name.as_str())) {
+                me.name = Some(name);
+                creds.save(&self.creds_path).await?;
+            }
+        }
+        Ok(())
+    }
+
+    pub async fn store_lid_mappings(&self, pairs: &[(String, String)]) {
+        let mut forward = Vec::new();
+        let mut reverse = Vec::new();
+        for (lid, pn) in pairs {
+            let (Some(lid), Some(pn)) = (jid::parse(lid), jid::parse(pn)) else { continue };
+            if lid.server != "lid" || pn.server != "s.whatsapp.net" || lid.user.is_empty() || pn.user.is_empty() {
+                continue;
+            }
+            forward.push((lid.user.to_owned(), Some(pn.user.as_bytes().to_vec())));
+            reverse.push((pn.user.to_owned(), Some(lid.user.as_bytes().to_vec())));
+        }
+        if forward.is_empty() {
+            return;
+        }
+        if let Err(error) = self.store.set(LID_TO_PN_KIND, forward).await.and(self.store.set(PN_TO_LID_KIND, reverse).await) {
+            warn!(%error, "failed to store lid mappings");
+        }
+    }
+
+    async fn lookup_mapping(&self, kind: &str, jid_text: &str, server: &str) -> Result<Option<String>, ClientError> {
+        let Some(user) = jid::parse(jid_text).map(|parts| parts.user.to_owned()) else { return Ok(None) };
+        let found = self.store.get(kind, vec![user.clone()]).await?.remove(&user);
+        Ok(found.map(|bytes| format!("{}@{server}", String::from_utf8_lossy(&bytes))))
+    }
+
+    pub async fn pn_for_lid(&self, lid: &str) -> Result<Option<String>, ClientError> {
+        self.lookup_mapping(LID_TO_PN_KIND, lid, "s.whatsapp.net").await
+    }
+
+    pub async fn lid_for_pn(&self, pn: &str) -> Result<Option<String>, ClientError> {
+        self.lookup_mapping(PN_TO_LID_KIND, pn, "lid").await
+    }
+
+    async fn store_addressing_mappings(&self, node: &Node) {
+        let sender = node.attr("participant").or_else(|| node.attr("from")).unwrap_or_default();
+        let mut pairs = Vec::new();
+        if sender.ends_with("@lid") {
+            if let Some(pn) = node.attr("participant_pn").or_else(|| node.attr("sender_pn")).or_else(|| node.attr("peer_recipient_pn")) {
+                pairs.push((sender.to_owned(), pn.to_owned()));
+            }
+        } else if let Some(lid) = node.attr("participant_lid").or_else(|| node.attr("sender_lid")).or_else(|| node.attr("peer_recipient_lid")) {
+            pairs.push((lid.to_owned(), sender.to_owned()));
+        }
+        if let (Some(recipient), Some(alt)) = (node.attr("recipient"), node.attr("recipient_pn").or_else(|| node.attr("recipient_lid"))) {
+            if recipient.ends_with("@lid") {
+                pairs.push((recipient.to_owned(), alt.to_owned()));
+            } else {
+                pairs.push((alt.to_owned(), recipient.to_owned()));
+            }
+        }
+        self.store_lid_mappings(&pairs).await;
+    }
+
+    pub async fn send_presence(&self, available: bool) -> Result<(), ClientError> {
+        let me = self.me().await?;
+        let name = me.name.clone().or_else(|| message::user_of(&me.id)).unwrap_or_default().replace('@', "");
+        let kind = if available { "available" } else { "unavailable" };
+        Ok(self.socket()?.send(Node::new("presence", &[("name", &name), ("type", kind)], Content::None)).await?)
+    }
+
+    pub async fn send_chat_state(&self, chat: &str, state: ChatState) -> Result<(), ClientError> {
+        let me = self.me().await?;
+        let from = if chat.ends_with("@lid") { me.lid.clone().unwrap_or(me.id.clone()) } else { me.id.clone() };
+        let child = match state {
+            ChatState::Composing => Node::new("composing", &[], Content::None),
+            ChatState::Recording => Node::new("composing", &[("media", "audio")], Content::None),
+            ChatState::Paused => Node::new("paused", &[], Content::None),
+        };
+        Ok(self.socket()?.send(Node::new("chatstate", &[("from", &from), ("to", chat)], Content::Nodes(vec![child]))).await?)
+    }
+
+    pub async fn read_messages(&self, messages: &[&IncomingMessage]) -> Result<(), ClientError> {
+        let mut groups: BTreeMap<(String, Option<String>), Vec<String>> = BTreeMap::new();
+        for message in messages.iter().filter(|message| !message.from_me) {
+            let participant = message.chat.ends_with("@g.us").then(|| message.sender.clone());
+            groups.entry((message.chat.clone(), participant)).or_default().push(message.id.clone());
+        }
+        let timestamp = SystemTime::now().duration_since(UNIX_EPOCH).map_or(0, |elapsed| elapsed.as_secs()).to_string();
+        let socket = self.socket()?;
+        for ((chat, participant), ids) in groups {
+            let mut attrs = vec![("id", ids[0].as_str()), ("t", timestamp.as_str()), ("to", chat.as_str()), ("type", "read")];
+            if let Some(participant) = participant.as_deref() {
+                attrs.push(("participant", participant));
+            }
+            let content = if ids.len() > 1 {
+                let items = ids[1..].iter().map(|id| Node::new("item", &[("id", id)], Content::None)).collect();
+                Content::Nodes(vec![Node::new("list", &[], Content::Nodes(items))])
+            } else {
+                Content::None
+            };
+            socket.send(Node::new("receipt", &attrs, content)).await?;
+        }
+        Ok(())
+    }
+
+    pub async fn react(&self, target: &IncomingMessage, emoji: &str) -> Result<String, ClientError> {
+        self.send_message(&target.chat, &message::reaction_message(&target.chat, target, emoji)).await
+    }
+
+    pub async fn edit_text(&self, chat: &str, id: &str, text: &str) -> Result<String, ClientError> {
+        let me = self.me().await?;
+        let message = message::edit_message(chat, id, text);
+        let edit_id = message::generate_message_id(&me.id);
+        self.relay(chat, &message, &edit_id, &me, &[("edit", "1")]).await?;
+        Ok(edit_id)
+    }
+
+    pub async fn reject_call(&self, call: &CallEvent) -> Result<(), ClientError> {
+        let me = self.me().await?;
+        let node = Node::new(
+            "call",
+            &[("from", &me.id), ("to", &call.from)],
+            Content::Nodes(vec![Node::new(
+                "reject",
+                &[("call-id", &call.id), ("call-creator", &call.from), ("count", "0")],
+                Content::None,
+            )]),
+        );
+        self.socket()?.query(node).await?;
+        Ok(())
+    }
+
+    pub async fn profile_picture_url(&self, target: &str, high_resolution: bool) -> Result<Option<String>, ClientError> {
+        let kind = if high_resolution { "image" } else { "preview" };
+        let response = self
+            .socket()?
+            .query(Node::new(
+                "iq",
+                &[("target", target), ("to", S_WHATSAPP_NET), ("type", "get"), ("xmlns", "w:profile:picture")],
+                Content::Nodes(vec![Node::new("picture", &[("type", kind), ("query", "url")], Content::None)]),
+            ))
+            .await;
+        match response {
+            Ok(response) => Ok(response.child("picture").and_then(|picture| picture.attr("url")).map(str::to_owned)),
+            Err(SocketError::Query { code, .. }) if code == "404" || code == "401" => Ok(None),
+            Err(error) => Err(error.into()),
+        }
+    }
+
+    pub async fn set_blocked(&self, target: &str, blocked: bool) -> Result<(), ClientError> {
+        let (lid, pn) = if target.ends_with("@lid") {
+            (Some(target.to_owned()), self.pn_for_lid(target).await?)
+        } else {
+            (self.lid_for_pn(target).await?, Some(target.to_owned()))
+        };
+        let lid = lid.ok_or_else(|| ClientError::InvalidJid(format!("{target} (LID belum diketahui)")))?;
+        let action = if blocked { "block" } else { "unblock" };
+        let mut attrs = vec![("action", action), ("jid", lid.as_str())];
+        if blocked {
+            attrs.push(("pn_jid", pn.as_deref().ok_or_else(|| ClientError::InvalidJid(format!("{target} (nomor belum diketahui)")))?));
+        }
+        self.socket()?
+            .query(Node::new(
+                "iq",
+                &[("xmlns", "blocklist"), ("to", S_WHATSAPP_NET), ("type", "set")],
+                Content::Nodes(vec![Node::new("item", &attrs, Content::None)]),
+            ))
+            .await?;
+        Ok(())
     }
 
     pub async fn download_media(&self, message: &Message) -> Result<(Vec<u8>, Option<String>), ClientError> {
@@ -735,6 +943,16 @@ impl Client {
     }
 
     pub async fn send_media(&self, chat: &str, media: OutgoingMedia, quoted: Option<&IncomingMessage>) -> Result<String, ClientError> {
+        self.send_media_with(chat, media, &MediaExtras::default(), quoted).await
+    }
+
+    pub async fn send_media_with(
+        &self,
+        chat: &str,
+        media: OutgoingMedia,
+        extras: &MediaExtras,
+        quoted: Option<&IncomingMessage>,
+    ) -> Result<String, ClientError> {
         let me = self.me().await?;
         let media_type = media.media_type();
         let encrypted = media::encrypt(media.data(), media_type)?;
@@ -746,7 +964,7 @@ impl Client {
             }
         };
         let context = quoted.map(|quoted| message::quote_context(quoted, &me));
-        let message = message::media_message(&media, &uploaded, &encrypted, context);
+        let message = message::media_message(&media, &uploaded, &encrypted, context, extras);
         let id = message::generate_message_id(&me.id);
         self.relay(chat, &message, &id, &me, &[]).await?;
         Ok(id)
@@ -796,7 +1014,18 @@ impl Client {
 
     pub async fn group_metadata(&self, group: &str) -> Result<groups::GroupMetadata, ClientError> {
         let response = self.group_query(group, "get", vec![Node::new("query", &[("request", "interactive")], Content::None)]).await?;
-        groups::parse_metadata(&response).ok_or_else(|| ClientError::InvalidJid(group.to_owned()))
+        let metadata = groups::parse_metadata(&response).ok_or_else(|| ClientError::InvalidJid(group.to_owned()))?;
+        let pairs: Vec<(String, String)> = metadata
+            .participants
+            .iter()
+            .filter_map(|participant| match (&participant.lid, &participant.phone_number) {
+                (_, Some(pn)) if participant.jid.ends_with("@lid") => Some((participant.jid.clone(), pn.clone())),
+                (Some(lid), _) => Some((lid.clone(), participant.jid.clone())),
+                _ => None,
+            })
+            .collect();
+        self.store_lid_mappings(&pairs).await;
+        Ok(metadata)
     }
 
     pub async fn group_participants_update(
@@ -832,7 +1061,8 @@ impl Client {
             (Some(lid), true) => format!("{lid}@lid"),
             _ => format!("{own_pn}@s.whatsapp.net"),
         };
-        let devices = usync_devices(&socket, &[sender_identity, jid::format(chat_parts.user, chat_parts.server, None)]).await?;
+        let (devices, lid_pairs) = usync_devices(&socket, &[sender_identity, jid::format(chat_parts.user, chat_parts.server, None)]).await?;
+        self.store_lid_mappings(&lid_pairs).await;
         let own_message = message::device_sent(chat, message);
         let recipients: Vec<(String, &Message)> = devices
             .into_iter()
@@ -843,14 +1073,14 @@ impl Client {
                 (device, if own { &own_message } else { message })
             })
             .collect();
-        let mediatype = message::media_type_of(message);
-        let (participants, include_identity) = self.encrypt_participants(&socket, &recipients, mediatype).await?;
+        let enc_attrs = message::enc_attrs(message);
+        let (participants, include_identity) = self.encrypt_participants(&socket, &recipients, &enc_attrs).await?;
         if participants.is_empty() {
             return Err(ClientError::NoRecipients);
         }
         let mut content = vec![Node::new("participants", &[], Content::Nodes(participants))];
         self.push_device_identity(&mut content, include_identity).await;
-        let stanza_type = if mediatype.is_some() { "media" } else { "text" };
+        let stanza_type = message::stanza_type(message);
         let mut attrs = vec![("id", id), ("to", chat), ("type", stanza_type)];
         attrs.extend_from_slice(extra);
         socket.send(Node::new("message", &attrs, Content::Nodes(content))).await?;
@@ -871,8 +1101,9 @@ impl Client {
         let addressing_mode = if metadata.addressing_mode == "lid" { "lid" } else { "pn" };
         let expiration = metadata.ephemeral.map(|seconds| seconds.to_string());
         let members: Vec<String> = metadata.participants.iter().map(|participant| participant.jid.clone()).collect();
-        let devices: Vec<String> =
-            usync_devices(socket, &members).await?.into_iter().filter(|device| !is_own_device(device, me)).collect();
+        let (devices, lid_pairs) = usync_devices(socket, &members).await?;
+        self.store_lid_mappings(&lid_pairs).await;
+        let devices: Vec<String> = devices.into_iter().filter(|device| !is_own_device(device, me)).collect();
         let sender_identity = match (&me.lid, addressing_mode) {
             (Some(lid), "lid") => lid.clone(),
             _ => me.id.clone(),
@@ -903,20 +1134,18 @@ impl Client {
             ..Default::default()
         };
         let recipients: Vec<(String, &Message)> = needs_key.iter().map(|device| (device.clone(), &distribution_message)).collect();
-        let mediatype = message::media_type_of(message);
-        let (participants, include_identity) = self.encrypt_participants(socket, &recipients, mediatype).await?;
+        let extra_enc_attrs = message::enc_attrs(message);
+        let (participants, include_identity) = self.encrypt_participants(socket, &recipients, &extra_enc_attrs).await?;
         memory.extend(participants.iter().filter_map(|participant| participant.attr("jid").map(str::to_owned)));
 
         let mut enc_attrs = vec![("v", "2"), ("type", "skmsg")];
-        if let Some(mediatype) = mediatype {
-            enc_attrs.push(("mediatype", mediatype));
-        }
+        enc_attrs.extend_from_slice(&extra_enc_attrs);
         let mut content = vec![Node::new("enc", &enc_attrs, Content::Bytes(ciphertext))];
         if !participants.is_empty() {
             content.push(Node::new("participants", &[], Content::Nodes(participants)));
         }
         self.push_device_identity(&mut content, include_identity).await;
-        let stanza_type = if mediatype.is_some() { "media" } else { "text" };
+        let stanza_type = message::stanza_type(message);
         let mut attrs = vec![("id", id), ("to", group), ("type", stanza_type), ("addressing_mode", addressing_mode)];
         if let Some(expiration) = expiration.as_deref() {
             attrs.push(("expiration", expiration));
@@ -932,7 +1161,7 @@ impl Client {
         &self,
         socket: &SocketHandle,
         recipients: &[(String, &Message)],
-        mediatype: Option<&str>,
+        extra_enc_attrs: &[(&str, &str)],
     ) -> Result<(Vec<Node>, bool), ClientError> {
         if recipients.is_empty() {
             return Ok((Vec::new(), false));
@@ -948,9 +1177,7 @@ impl Client {
                 Ok(ciphertext) => {
                     include_identity |= matches!(ciphertext, signal::Ciphertext::PreKey(_));
                     let mut enc_attrs = vec![("v", "2"), ("type", ciphertext.kind())];
-                    if let Some(mediatype) = mediatype {
-                        enc_attrs.push(("mediatype", mediatype));
-                    }
+                    enc_attrs.extend_from_slice(extra_enc_attrs);
                     participants.push(Node::new(
                         "to",
                         &[("jid", device)],
@@ -1121,7 +1348,7 @@ fn log_upload(result: Result<usize, ClientError>) {
     }
 }
 
-async fn usync_devices(socket: &SocketHandle, users: &[String]) -> Result<Vec<String>, ClientError> {
+async fn usync_devices(socket: &SocketHandle, users: &[String]) -> Result<(Vec<String>, Vec<(String, String)>), ClientError> {
     let sid: String = crypto::random_bytes::<8>().iter().map(|byte| format!("{byte:02x}")).collect();
     let list = users.iter().map(|user| Node::new("user", &[("jid", user)], Content::None)).collect();
     let response = socket
@@ -1145,7 +1372,35 @@ async fn usync_devices(socket: &SocketHandle, users: &[String]) -> Result<Vec<St
             )]),
         ))
         .await?;
-    Ok(parse_usync_devices(&response))
+    Ok((parse_usync_devices(&response), parse_usync_lids(&response)))
+}
+
+fn parse_usync_lids(response: &Node) -> Vec<(String, String)> {
+    response
+        .child("usync")
+        .and_then(|usync| usync.child("list"))
+        .map(Node::children)
+        .unwrap_or_default()
+        .iter()
+        .filter_map(|user| {
+            let pn = user.attr("jid").filter(|jid| jid.ends_with("@s.whatsapp.net"))?;
+            let lid = user.child("lid")?.attr("val")?;
+            Some((lid.to_owned(), pn.to_owned()))
+        })
+        .collect()
+}
+
+fn parse_call(node: &Node) -> Option<CallEvent> {
+    let info = node.children().first()?;
+    Some(CallEvent {
+        id: info.attr("call-id")?.to_owned(),
+        from: info.attr("call-creator").or_else(|| info.attr("from")).or_else(|| node.attr("from"))?.to_owned(),
+        chat: node.attr("from").unwrap_or_default().to_owned(),
+        status: info.tag.clone(),
+        is_video: info.child("video").is_some(),
+        is_group: info.attr("type") == Some("group") || info.attr("group-jid").is_some(),
+        offline: node.attr("offline").is_some(),
+    })
 }
 
 fn parse_usync_devices(response: &Node) -> Vec<String> {
@@ -1232,6 +1487,33 @@ mod tests {
 
         let message = Node::new("message", &[("from", "1@lid"), ("id", "7"), ("participant", "2@lid")], Content::None);
         assert_eq!(ack_node(&message, Some("62812:3@s.whatsapp.net")).attr("from"), Some("62812:3@s.whatsapp.net"));
+    }
+
+    #[test]
+    fn parses_calls_and_usync_lids() {
+        let call = Node::new(
+            "call",
+            &[("from", "111@lid"), ("id", "1")],
+            Content::Nodes(vec![Node::new(
+                "offer",
+                &[("call-id", "C1"), ("call-creator", "111@lid")],
+                Content::Nodes(vec![Node::new("video", &[], Content::None)]),
+            )]),
+        );
+        let parsed = parse_call(&call).unwrap();
+        assert_eq!((parsed.id.as_str(), parsed.from.as_str(), parsed.status.as_str(), parsed.is_video), ("C1", "111@lid", "offer", true));
+
+        let user = Node::new(
+            "user",
+            &[("jid", "6281200000000@s.whatsapp.net")],
+            Content::Nodes(vec![Node::new("lid", &[("val", "100000000000001@lid")], Content::None)]),
+        );
+        let response = Node::new(
+            "iq",
+            &[],
+            Content::Nodes(vec![Node::new("usync", &[], Content::Nodes(vec![Node::new("list", &[], Content::Nodes(vec![user]))]))]),
+        );
+        assert_eq!(parse_usync_lids(&response), [("100000000000001@lid".to_owned(), "6281200000000@s.whatsapp.net".to_owned())]);
     }
 
     #[test]

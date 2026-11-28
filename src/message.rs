@@ -8,8 +8,8 @@ use crate::binary::{Content, Node};
 use crate::crypto;
 use crate::media::{Encrypted, Uploaded};
 use crate::proto::message::{
-    AudioMessage, DeviceSentMessage, DocumentMessage, ExtendedTextMessage, ImageMessage, ProtocolMessage, StickerMessage, VideoMessage,
-    protocol_message,
+    AudioMessage, DeviceSentMessage, DocumentMessage, ExtendedTextMessage, ImageMessage, ProtocolMessage, ReactionMessage, StickerMessage,
+    VideoMessage, protocol_message,
 };
 use crate::proto::{ContextInfo, Message, MessageKey};
 
@@ -154,6 +154,64 @@ pub fn text_message_with_mentions(text: &str, quoted: Option<&IncomingMessage>, 
     }
 }
 
+fn target_key(chat: &str, target: &IncomingMessage) -> MessageKey {
+    let is_group = jid::parse(chat).is_some_and(|parts| parts.server == "g.us");
+    MessageKey {
+        remote_jid: Some(chat.to_owned()),
+        from_me: Some(target.from_me),
+        id: Some(target.id.clone()),
+        participant: (is_group && !target.from_me).then(|| target.sender.clone()),
+    }
+}
+
+pub fn reaction_message(chat: &str, target: &IncomingMessage, emoji: &str) -> Message {
+    let timestamp = SystemTime::now().duration_since(UNIX_EPOCH).map_or(0, |elapsed| elapsed.as_millis() as i64);
+    Message {
+        reaction_message: Some(ReactionMessage {
+            key: Some(target_key(chat, target)),
+            text: Some(emoji.to_owned()),
+            sender_timestamp_ms: Some(timestamp),
+            ..Default::default()
+        }),
+        ..Default::default()
+    }
+}
+
+pub fn edit_message(chat: &str, id: &str, text: &str) -> Message {
+    let timestamp = SystemTime::now().duration_since(UNIX_EPOCH).map_or(0, |elapsed| elapsed.as_millis() as i64);
+    Message {
+        protocol_message: Some(Box::new(ProtocolMessage {
+            key: Some(MessageKey { remote_jid: Some(chat.to_owned()), from_me: Some(true), id: Some(id.to_owned()), participant: None }),
+            edited_message: Some(Box::new(Message { conversation: Some(text.to_owned()), ..Default::default() })),
+            timestamp_ms: Some(timestamp),
+            r#type: Some(protocol_message::Type::MessageEdit as i32),
+            ..Default::default()
+        })),
+        ..Default::default()
+    }
+}
+
+pub fn stanza_type(message: &Message) -> &'static str {
+    if message.reaction_message.is_some() {
+        return "reaction";
+    }
+    if media_type_of(message).is_some() {
+        return "media";
+    }
+    "text"
+}
+
+pub fn enc_attrs(message: &Message) -> Vec<(&'static str, &'static str)> {
+    let mut attrs = Vec::new();
+    if let Some(mediatype) = media_type_of(message) {
+        attrs.push(("mediatype", mediatype));
+    }
+    if message.reaction_message.is_some() {
+        attrs.push(("decrypt-fail", "hide"));
+    }
+    attrs
+}
+
 pub fn revoke_message(chat: &str, target: &IncomingMessage) -> Message {
     let is_group = jid::parse(chat).is_some_and(|parts| parts.server == "g.us");
     Message {
@@ -248,7 +306,23 @@ impl OutgoingMedia {
     }
 }
 
-pub fn media_message(media: &OutgoingMedia, uploaded: &Uploaded, encrypted: &Encrypted, context: Option<ContextInfo>) -> Message {
+#[derive(Debug, Clone, Default)]
+pub struct MediaExtras {
+    pub jpeg_thumbnail: Option<Vec<u8>>,
+    pub width: Option<u32>,
+    pub height: Option<u32>,
+    pub seconds: Option<u32>,
+    pub waveform: Option<Vec<u8>>,
+    pub animated: bool,
+}
+
+pub fn media_message(
+    media: &OutgoingMedia,
+    uploaded: &Uploaded,
+    encrypted: &Encrypted,
+    context: Option<ContextInfo>,
+    extras: &MediaExtras,
+) -> Message {
     let timestamp = SystemTime::now().duration_since(UNIX_EPOCH).map_or(0, |elapsed| elapsed.as_secs());
     let context = context.map(Box::new);
     let file_length = Some(media.data().len() as u64);
@@ -270,7 +344,13 @@ pub fn media_message(media: &OutgoingMedia, uploaded: &Uploaded, encrypted: &Enc
     }
     match media {
         OutgoingMedia::Image { mimetype, caption, .. } => Message {
-            image_message: Some(Box::new(media_fields!(ImageMessage { mimetype: Some(mimetype.clone()), caption: caption.clone() }))),
+            image_message: Some(Box::new(media_fields!(ImageMessage {
+                mimetype: Some(mimetype.clone()),
+                caption: caption.clone(),
+                jpeg_thumbnail: extras.jpeg_thumbnail.clone(),
+                width: extras.width,
+                height: extras.height,
+            }))),
             ..Default::default()
         },
         OutgoingMedia::Video { mimetype, caption, gif, .. } => Message {
@@ -278,11 +358,20 @@ pub fn media_message(media: &OutgoingMedia, uploaded: &Uploaded, encrypted: &Enc
                 mimetype: Some(mimetype.clone()),
                 caption: caption.clone(),
                 gif_playback: Some(*gif),
+                jpeg_thumbnail: extras.jpeg_thumbnail.clone(),
+                width: extras.width,
+                height: extras.height,
+                seconds: extras.seconds,
             }))),
             ..Default::default()
         },
         OutgoingMedia::Audio { mimetype, ptt, .. } => Message {
-            audio_message: Some(Box::new(media_fields!(AudioMessage { mimetype: Some(mimetype.clone()), ptt: Some(*ptt) }))),
+            audio_message: Some(Box::new(media_fields!(AudioMessage {
+                mimetype: Some(mimetype.clone()),
+                ptt: Some(*ptt),
+                seconds: extras.seconds,
+                waveform: extras.waveform.clone(),
+            }))),
             ..Default::default()
         },
         OutgoingMedia::Document { mimetype, file_name, caption, .. } => Message {
@@ -290,11 +379,17 @@ pub fn media_message(media: &OutgoingMedia, uploaded: &Uploaded, encrypted: &Enc
                 mimetype: Some(mimetype.clone()),
                 file_name: Some(file_name.clone()),
                 caption: caption.clone(),
+                jpeg_thumbnail: extras.jpeg_thumbnail.clone(),
             }))),
             ..Default::default()
         },
         OutgoingMedia::Sticker { .. } => Message {
-            sticker_message: Some(Box::new(media_fields!(StickerMessage { mimetype: Some("image/webp".into()) }))),
+            sticker_message: Some(Box::new(media_fields!(StickerMessage {
+                mimetype: Some("image/webp".into()),
+                width: extras.width,
+                height: extras.height,
+                is_animated: Some(extras.animated),
+            }))),
             ..Default::default()
         },
     }
@@ -392,6 +487,32 @@ mod tests {
         assert_eq!(unpad(&[5]), None);
         let id = generate_message_id(&me().id);
         assert!(id.starts_with("3EB0") && id.len() == 22 && id.chars().all(|c| c.is_ascii_hexdigit()));
+    }
+
+    #[test]
+    fn reaction_and_edit_messages_carry_target_keys() {
+        let target = IncomingMessage {
+            id: "ABC".into(),
+            chat: "1203@g.us".into(),
+            sender: "222@lid".into(),
+            from_me: false,
+            category: None,
+            push_name: None,
+            timestamp: 0,
+            offline: false,
+            message: Message::default(),
+        };
+        let reaction = reaction_message("1203@g.us", &target, "ok");
+        let key = reaction.reaction_message.as_ref().unwrap().key.as_ref().unwrap();
+        assert_eq!((key.id.as_deref(), key.participant.as_deref(), key.from_me), (Some("ABC"), Some("222@lid"), Some(false)));
+        assert_eq!(stanza_type(&reaction), "reaction");
+        assert_eq!(enc_attrs(&reaction), [("decrypt-fail", "hide")]);
+
+        let edit = edit_message("111@lid", "XYZ", "baru");
+        let protocol = edit.protocol_message.as_ref().unwrap();
+        assert_eq!(protocol.r#type, Some(protocol_message::Type::MessageEdit as i32));
+        assert_eq!(protocol.edited_message.as_ref().unwrap().conversation.as_deref(), Some("baru"));
+        assert_eq!(stanza_type(&edit), "text");
     }
 
     #[test]

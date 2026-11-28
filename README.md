@@ -122,8 +122,13 @@ anyone with these files can act as your linked device.
 | App state sync (LTHash, MACs) | done | Baileys `encodeSyncdPatch` and whatsapp-rust-bridge LTHash vectors; live: 5 collections, 1244 mutations |
 | Group management API, participant events, mentions, revoke | done, live check pending | unit tests |
 
-Not implemented yet: media thumbnails, presence, reactions and edits, LID to phone number mapping,
-privacy tokens, calls, newsletters, sender key rotation when a member leaves.
+| Presence, chat state, read receipts, reactions, edits | done, live check pending | unit tests |
+| Media thumbnails, dimensions, duration, waveform, animated stickers (caller supplied) | done | unit tests |
+| LID to phone number mapping (messages, group metadata, usync) | done | unit tests |
+| Incoming calls (ack, event, reject), profile pictures, block and unblock | done, live check pending | unit tests |
+
+Not implemented yet: pairing code login, privacy tokens, newsletters, polls, sender key rotation
+when a member leaves.
 
 ## How parity is verified
 
