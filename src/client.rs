@@ -20,7 +20,9 @@ use crate::history;
 use crate::media::{self, MediaConn, MediaError};
 use crate::message::{self, IncomingMessage, OutgoingMedia};
 use crate::prekeys::{self, INITIAL_PRE_KEY_COUNT, MIN_PRE_KEY_COUNT};
-use crate::proto::{HistorySync, Message};
+use crate::appstate;
+use crate::proto::message::AppStateSyncKeyData;
+use crate::proto::{ExternalBlobReference, HistorySync, Message, SyncdMutations, SyncdPatch, SyncdSnapshot, SyncdVersion};
 use crate::signal::{self, LocalIdentity, PreKeyBundle, SessionRecord, SignalError};
 use crate::socket::{Event, Socket, SocketError, SocketHandle};
 use crate::store::{Store, StoreError};
@@ -34,6 +36,8 @@ const PEER_MESSAGE_KIND: &str = "peer-message";
 const SENDER_KEY_KIND: &str = "sender-key";
 const SENDER_KEY_MEMORY_KIND: &str = "sender-key-memory";
 const APP_STATE_KEY_KIND: &str = "app-state-sync-key";
+const APP_STATE_VERSION_KIND: &str = "app-state-sync-version";
+const MAX_APP_STATE_ROUNDS: u32 = 16;
 const HTTP_TIMEOUT: Duration = Duration::from_secs(120);
 const MAX_RETRIES: u32 = 5;
 const MAX_TRACKED_RETRIES: usize = 1000;
@@ -64,6 +68,8 @@ pub enum ClientError {
     NoRecipients,
     #[error("media: {0}")]
     Media(#[from] MediaError),
+    #[error("app state: {0}")]
+    AppState(#[from] appstate::AppStateError),
 }
 
 #[derive(Debug)]
@@ -73,6 +79,7 @@ pub enum ClientEvent {
     Connected(Me),
     Message { message: Box<IncomingMessage>, received_at: Instant, decrypted_at: Instant },
     HistorySync(Box<HistorySync>),
+    AppState(Vec<appstate::Mutation>),
     Node(Node),
 }
 
@@ -88,6 +95,7 @@ pub struct Client {
     http: reqwest::Client,
     events: mpsc::Sender<ClientEvent>,
     media_conn: Arc<Mutex<Option<(MediaConn, Instant)>>>,
+    app_state_lock: Arc<Mutex<()>>,
 }
 
 impl Client {
@@ -110,6 +118,7 @@ impl Client {
             http,
             events: events_tx.clone(),
             media_conn: Arc::new(Mutex::new(None)),
+            app_state_lock: Arc::new(Mutex::new(())),
         };
         let runner = client.clone();
         let task = tokio::spawn(async move { runner.run(version, events_tx).await });
@@ -192,6 +201,7 @@ impl Client {
                     };
                     tokio::spawn(self.clone().upload_pre_keys_if_required(socket.clone()));
                     tokio::spawn(self.clone().process_stored_peer_messages());
+                    tokio::spawn(self.clone().resync_app_state(appstate::COLLECTIONS.map(str::to_owned).to_vec()));
                     match me {
                         Some(me) => ClientEvent::Connected(me),
                         None => continue,
@@ -229,6 +239,17 @@ impl Client {
     }
 
     async fn handle_notification(&self, socket: &SocketHandle, node: &Node) {
+        if node.attr("type") == Some("server_sync") {
+            let collections: Vec<String> = node
+                .children()
+                .iter()
+                .filter(|child| child.tag == "collection")
+                .filter_map(|collection| collection.attr("name").map(str::to_owned))
+                .collect();
+            if !collections.is_empty() {
+                tokio::spawn(self.clone().resync_app_state(collections));
+            }
+        }
         if node.attr("type") == Some("encrypt") && node.attr("from") == Some(S_WHATSAPP_NET) {
             let count = prekeys::parse_count(node);
             if count.is_some_and(|count| count < MIN_PRE_KEY_COUNT) {
@@ -329,6 +350,7 @@ impl Client {
             if !entries.is_empty() {
                 info!(keys = entries.len(), "stored app state sync keys");
                 self.store.set(APP_STATE_KEY_KIND, entries).await?;
+                tokio::spawn(self.clone().resync_app_state(appstate::COLLECTIONS.map(str::to_owned).to_vec()));
             }
         }
         if let Some(notification) = protocol.history_sync_notification.clone() {
@@ -370,6 +392,154 @@ impl Client {
                 warn!(%error, "failed to clear stored peer message");
             }
         }
+    }
+
+    async fn app_state_keys(&self) -> Result<appstate::KeyRing, ClientError> {
+        let mut keys = appstate::KeyRing::new();
+        for (id, bytes) in self.store.list(APP_STATE_KEY_KIND).await? {
+            let (Ok(key_id), Ok(data)) = (STANDARD.decode(&id), AppStateSyncKeyData::decode(bytes.as_slice())) else { continue };
+            if let Some(key_data) = data.key_data {
+                keys.insert(key_id, appstate::expand_keys(&key_data));
+            }
+        }
+        Ok(keys)
+    }
+
+    async fn load_app_state(&self, name: &str) -> Result<appstate::CollectionState, ClientError> {
+        match self.store.get(APP_STATE_VERSION_KIND, vec![name.to_owned()]).await?.remove(name) {
+            Some(bytes) => Ok(serde_json::from_slice(&bytes)?),
+            None => Ok(appstate::CollectionState::default()),
+        }
+    }
+
+    async fn store_app_state(&self, name: &str, state: &appstate::CollectionState) -> Result<(), ClientError> {
+        Ok(self.store.set(APP_STATE_VERSION_KIND, vec![(name.to_owned(), Some(serde_json::to_vec(state)?))]).await?)
+    }
+
+    async fn download_blob(&self, blob: &ExternalBlobReference) -> Result<Vec<u8>, ClientError> {
+        let reference = media::MediaRef {
+            media_type: "md-app-state",
+            url: None,
+            direct_path: blob.direct_path.clone(),
+            media_key: blob.media_key.clone().unwrap_or_default(),
+            file_sha256: blob.file_sha256.clone(),
+            file_enc_sha256: blob.file_enc_sha256.clone(),
+            mimetype: None,
+        };
+        Ok(media::download(&self.http, &reference).await?)
+    }
+
+    async fn resync_app_state(self, collections: Vec<String>) {
+        let _guard = self.app_state_lock.lock().await;
+        if let Err(error) = self.resync_app_state_inner(collections).await {
+            warn!(%error, "app state sync failed");
+        }
+    }
+
+    async fn resync_app_state_inner(&self, collections: Vec<String>) -> Result<(), ClientError> {
+        let keys = self.app_state_keys().await?;
+        if keys.is_empty() {
+            debug!("no app state sync keys yet, skipping app state sync");
+            return Ok(());
+        }
+        let mut pending = collections;
+        let mut rounds = 0;
+        while !pending.is_empty() && rounds < MAX_APP_STATE_ROUNDS {
+            rounds += 1;
+            let mut states = HashMap::new();
+            let mut nodes = Vec::new();
+            for name in &pending {
+                let state = self.load_app_state(name).await?;
+                let version = state.version.to_string();
+                let return_snapshot = (state.version == 0).to_string();
+                nodes.push(Node::new(
+                    "collection",
+                    &[("name", name), ("version", &version), ("return_snapshot", &return_snapshot)],
+                    Content::None,
+                ));
+                states.insert(name.clone(), state);
+            }
+            let response = self
+                .socket()?
+                .query(Node::new(
+                    "iq",
+                    &[("to", S_WHATSAPP_NET), ("xmlns", "w:sync:app:state"), ("type", "set")],
+                    Content::Nodes(vec![Node::new("sync", &[], Content::Nodes(nodes))]),
+                ))
+                .await?;
+            let mut next_pending = Vec::new();
+            for collection in response.child("sync").map(Node::children).unwrap_or_default() {
+                let Some(name) = collection.attr("name") else { continue };
+                let mut state = states.remove(name).unwrap_or_default();
+                match self.apply_collection(name, collection, &mut state, &keys).await {
+                    Ok(mutations) => {
+                        self.store_app_state(name, &state).await?;
+                        info!(collection = name, version = state.version, mutations = mutations.len(), "app state synced");
+                        if !mutations.is_empty() {
+                            let _ = self.events.send(ClientEvent::AppState(mutations)).await;
+                        }
+                        if collection.attr("has_more_patches") == Some("true") {
+                            next_pending.push(name.to_owned());
+                        }
+                    }
+                    Err(error) => warn!(%error, collection = name, "failed to sync app state collection"),
+                }
+            }
+            pending = next_pending;
+        }
+        Ok(())
+    }
+
+    async fn apply_collection(
+        &self,
+        name: &str,
+        collection: &Node,
+        state: &mut appstate::CollectionState,
+        keys: &appstate::KeyRing,
+    ) -> Result<Vec<appstate::Mutation>, ClientError> {
+        if let Some(error) = collection.child("error") {
+            return Err(ClientError::Socket(SocketError::Query {
+                code: error.attr("code").unwrap_or_default().to_owned(),
+                text: error.attr("text").unwrap_or("app state error").to_owned(),
+            }));
+        }
+        let mut mutations = Vec::new();
+        if let Some(content) = collection.child("snapshot").and_then(Node::content_bytes) {
+            let blob = ExternalBlobReference::decode(content).map_err(|error| ClientError::Plaintext(error.into()))?;
+            let snapshot = SyncdSnapshot::decode(self.download_blob(&blob).await?.as_slice()).map_err(|error| ClientError::Plaintext(error.into()))?;
+            let (restored, decoded) = appstate::decode_snapshot(name, &snapshot, keys)?;
+            if !decoded.verified {
+                warn!(collection = name, version = restored.version, "app state snapshot mac mismatch, keeping partial state");
+            }
+            *state = restored;
+            mutations.extend(decoded.mutations);
+        }
+        let patches_node = collection.child("patches").unwrap_or(collection);
+        let base_version: u64 = collection.attr("version").and_then(|version| version.parse().ok()).unwrap_or(state.version);
+        for patch_node in patches_node.children().iter().filter(|child| child.tag == "patch") {
+            let Some(content) = patch_node.content_bytes() else { continue };
+            let mut patch = SyncdPatch::decode(content).map_err(|error| ClientError::Plaintext(error.into()))?;
+            if patch.version.is_none() {
+                patch.version = Some(SyncdVersion { version: Some(base_version + 1) });
+            }
+            if let Some(external) = patch.external_mutations.clone() {
+                let downloaded =
+                    SyncdMutations::decode(self.download_blob(&external).await?.as_slice()).map_err(|error| ClientError::Plaintext(error.into()))?;
+                patch.mutations.extend(downloaded.mutations);
+            }
+            match appstate::decode_patch(name, &patch, state, keys) {
+                Ok(decoded) => {
+                    mutations.extend(decoded.mutations);
+                    if !decoded.verified {
+                        warn!(collection = name, version = state.version, "app state lt hash mismatch, skipping remaining patches");
+                        break;
+                    }
+                }
+                Err(error @ appstate::AppStateError::MissingKey(_)) => return Err(error.into()),
+                Err(error) => warn!(%error, collection = name, "failed to decode app state patch, skipping"),
+            }
+        }
+        Ok(mutations)
     }
 
     pub async fn download_media(&self, message: &Message) -> Result<(Vec<u8>, Option<String>), ClientError> {

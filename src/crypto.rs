@@ -156,6 +156,12 @@ pub fn hmac_sha256_verify_truncated(key: &[u8], message: &[u8], tag: &[u8]) -> b
     !tag.is_empty() && mac.verify_truncated_left(tag).is_ok()
 }
 
+pub fn hmac_sha512(key: &[u8], message: &[u8]) -> [u8; 64] {
+    let mut mac = <Hmac<sha2::Sha512> as Mac>::new_from_slice(key).expect("hmac accepts any key length");
+    mac.update(message);
+    mac.finalize().into_bytes().into()
+}
+
 pub fn random_bytes<const N: usize>() -> [u8; N] {
     let mut bytes = [0u8; N];
     OsRng.fill_bytes(&mut bytes);

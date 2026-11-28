@@ -26,9 +26,10 @@ top of audited primitives (curve25519-dalek, RustCrypto AES-GCM/HKDF/SHA-2, rust
 | Sender keys: group decrypt, distribution processing, group send with key fan-out | done, live group reply delivered and read | Baileys `GroupCipher` vectors both directions |
 | Retry receipts (with key bundle from the second retry), nack after retry | done | live: sender re-sent undecryptable group messages |
 | Media download and decrypt (MAC and SHA-256 verified), media encrypt | done | Baileys `encryptedStream` vectors for 7 media types |
-| History sync download and inflate, app state sync key storage, hist_sync receipt | done, awaiting live check | |
-| Media upload (media_conn, host fallback, conn refresh), image/video/audio/document/sticker messages | done, awaiting live check | |
-| App state patch decoding (LTHash, mutations) | next | |
+| History sync download and inflate, app state sync key storage, hist_sync receipt | done | live: 78 + 17 conversations |
+| Media upload (media_conn, host fallback, conn refresh), image/video/audio/document/sticker messages | done | live: `.echo` image delivered and read |
+| App state sync: snapshots, patches, external mutations, LTHash and MAC verification | done | Baileys `encodeSyncdPatch` + whatsapp-rust-bridge LTHash vectors; live: 5 collections, 1244 mutations, all MACs verified |
+| Bot feature port (28 commands and services) | next | |
 | Media upload/download, app state sync | planned | |
 
 The example bot answers only `.resp` (respond time, WA server ping, CPU and RAM). Every other
@@ -64,6 +65,7 @@ node oracle/gen-prekey-vectors.mjs ../iRexusTyps/lib tests/vectors/prekeys.json
 node oracle/gen-signal-vectors.mjs ../iRexusTyps tests/vectors/signal.json
 node oracle/gen-group-vectors.mjs ../iRexusTyps/lib tests/vectors/group.json
 node oracle/gen-media-vectors.mjs ../iRexusTyps/lib tests/vectors/media.json
+node oracle/gen-appstate-vectors.mjs ../iRexusTyps/lib tests/vectors/appstate.json
 cargo test
 ```
 

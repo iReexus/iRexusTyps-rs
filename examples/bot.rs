@@ -59,6 +59,15 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
             ClientEvent::HistorySync(history) => {
                 println!("history sync type {:?} chunk {:?}: {} chats", history.sync_type, history.chunk_order, history.conversations.len())
             }
+            ClientEvent::AppState(mutations) => {
+                let collection = mutations.first().map_or("", |mutation| mutation.collection.as_str());
+                let kinds: std::collections::BTreeMap<&str, usize> =
+                    mutations.iter().fold(std::collections::BTreeMap::new(), |mut counts, mutation| {
+                        *counts.entry(mutation.index.first().map_or("?", String::as_str)).or_default() += 1;
+                        counts
+                    });
+                println!("app state {collection}: {} mutations {kinds:?}", mutations.len());
+            }
             ClientEvent::Node(node) => println!("node <{}> {:?}", node.tag, node.attrs),
         }
     }
