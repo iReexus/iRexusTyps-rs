@@ -23,12 +23,13 @@ top of audited primitives (curve25519-dalek, RustCrypto AES-GCM/HKDF/SHA-2, rust
 | Signal 1:1 sessions (X3DH, Double Ratchet), pkmsg/msg encrypt and decrypt | done | libsignal pkmsg vectors; bidirectional ratchet ping-pong against libsignal; live phone |
 | Incoming messages: decrypt, receipts, acks, peer message storage | done | live |
 | Sending 1:1 text: usync devices, pre-key bundles, device fan-out, own-device DSM | done, awaiting live reply test | |
-| Group messages (sender keys), retry receipts | next | |
+| Sender keys: group decrypt, distribution processing, group send with key fan-out | done, group reply awaiting live test | Baileys `GroupCipher` vectors both directions |
+| Retry receipts (with key bundle from the second retry), nack after retry | done | live: sender re-sent undecryptable group messages |
+| App state sync, history sync processing | next | |
 | Media upload/download, app state sync | planned | |
 
 The example bot answers only `.resp` (respond time, WA server ping, CPU and RAM). Every other
-message is decrypted, receipted and logged without a reply. Group messages are not decrypted yet,
-so they stay unreceipted until sender keys land. Decrypted peer messages from the primary phone
+message is decrypted, receipted and logged without a reply. Decrypted peer messages from the primary phone
 (app state keys, history sync) are stored in the key store for later processing.
 
 ## Try it
@@ -58,6 +59,7 @@ node oracle/gen-noise-vectors.mjs ../iRexusTyps/lib tests/vectors/noise.json
 node oracle/gen-pairing-vectors.mjs ../iRexusTyps/lib tests/vectors/pairing.json
 node oracle/gen-prekey-vectors.mjs ../iRexusTyps/lib tests/vectors/prekeys.json
 node oracle/gen-signal-vectors.mjs ../iRexusTyps tests/vectors/signal.json
+node oracle/gen-group-vectors.mjs ../iRexusTyps/lib tests/vectors/group.json
 cargo test
 ```
 

@@ -1,3 +1,4 @@
+use std::collections::{BTreeSet, HashMap};
 use std::io;
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
@@ -12,6 +13,7 @@ use crate::auth::{Creds, Me};
 use crate::binary::jid::{self, S_WHATSAPP_NET};
 use crate::binary::{Content, Node};
 use crate::crypto::{self, KeyPair};
+use crate::group::{self, SenderKeyRecord};
 use crate::message::{self, IncomingMessage};
 use crate::prekeys::{self, INITIAL_PRE_KEY_COUNT, MIN_PRE_KEY_COUNT};
 use crate::proto::Message;
@@ -25,6 +27,10 @@ const UPLOAD_RETRIES: u32 = 3;
 const SESSION_KIND: &str = "session";
 const IDENTITY_KIND: &str = "identity-key";
 const PEER_MESSAGE_KIND: &str = "peer-message";
+const SENDER_KEY_KIND: &str = "sender-key";
+const SENDER_KEY_MEMORY_KIND: &str = "sender-key-memory";
+const MAX_RETRIES: u32 = 5;
+const MAX_TRACKED_RETRIES: usize = 1000;
 
 #[derive(Debug, thiserror::Error)]
 pub enum ClientError {
@@ -69,6 +75,7 @@ pub struct Client {
     upload_lock: Arc<Mutex<()>>,
     signal_lock: Arc<Mutex<()>>,
     socket: Arc<std::sync::Mutex<Option<SocketHandle>>>,
+    retries: Arc<std::sync::Mutex<HashMap<String, u32>>>,
 }
 
 impl Client {
@@ -84,6 +91,7 @@ impl Client {
             upload_lock: Arc::new(Mutex::new(())),
             signal_lock: Arc::new(Mutex::new(())),
             socket: Arc::new(std::sync::Mutex::new(None)),
+            retries: Arc::new(std::sync::Mutex::new(HashMap::new())),
         };
         let (events_tx, events_rx) = mpsc::channel(256);
         let runner = client.clone();
@@ -233,11 +241,18 @@ impl Client {
                     .decrypt(&envelope.author, kind, payload)
                     .await
                     .and_then(|plaintext| Ok(message::decode_plaintext(&plaintext)?)),
+                ("enc", Some("skmsg")) => self
+                    .decrypt_group(&envelope.chat, &envelope.author, payload)
+                    .await
+                    .and_then(|plaintext| Ok(message::decode_plaintext(&plaintext)?)),
                 ("enc", kind) => Err(ClientError::UnsupportedEncryption(kind.unwrap_or_default().to_owned())),
                 _ => continue,
             };
             match result {
                 Ok(message) => {
+                    if let Err(error) = self.process_distribution(&envelope.author, &message).await {
+                        warn!(%error, id = %envelope.id, "failed to process sender key distribution");
+                    }
                     let mut merged = decoded.take().unwrap_or_default();
                     merged.merge(message.encode_to_vec().as_slice()).map_err(|error| ClientError::Plaintext(error.into()))?;
                     decoded = Some(merged);
@@ -245,9 +260,19 @@ impl Client {
                 Err(error) => failure = Some(error),
             }
         }
+        let retry_key = format!("{}:{}", envelope.id, node.attr("participant").unwrap_or_default());
         let Some(decoded) = decoded.filter(|_| failure.is_none() || category == Some("peer")) else {
-            return Err(failure.unwrap_or(ClientError::UnsupportedEncryption("none".into())));
+            let error = failure.unwrap_or(ClientError::UnsupportedEncryption("none".into()));
+            if category != Some("peer") {
+                warn!(%error, id = %envelope.id, from = node.attr("from"), "failed to decrypt, requesting retry");
+                if let Err(retry_error) = self.request_retry(socket, node, &me, &retry_key).await {
+                    warn!(error = %retry_error, "failed to send retry receipt");
+                }
+                return Ok(None);
+            }
+            return Err(error);
         };
+        self.retries.lock().unwrap_or_else(|poisoned| poisoned.into_inner()).remove(&retry_key);
         if let Some(error) = failure {
             warn!(%error, id = %envelope.id, "peer message partially failed to decrypt");
         }
@@ -266,6 +291,96 @@ impl Client {
             offline: node.attr("offline").is_some(),
             message: decoded,
         }))
+    }
+
+    async fn request_retry(&self, socket: &SocketHandle, node: &Node, me: &Me, retry_key: &str) -> Result<(), ClientError> {
+        let count = {
+            let mut retries = self.retries.lock().unwrap_or_else(|poisoned| poisoned.into_inner());
+            if retries.len() > MAX_TRACKED_RETRIES {
+                retries.clear();
+            }
+            let count = retries.entry(retry_key.to_owned()).or_insert(0);
+            *count += 1;
+            *count
+        };
+        if count <= MAX_RETRIES {
+            let count_text = count.to_string();
+            let id = node.attr("id").unwrap_or_default();
+            let mut attrs = vec![("id", id), ("type", "retry"), ("to", node.attr("from").unwrap_or_default())];
+            for key in ["recipient", "participant"] {
+                if let Some(value) = node.attr(key) {
+                    attrs.push((key, value));
+                }
+            }
+            let registration_id = u32::from(self.creds.lock().await.registration_id);
+            let mut content = vec![
+                Node::new(
+                    "retry",
+                    &[("count", &count_text), ("id", id), ("t", node.attr("t").unwrap_or_default()), ("v", "1"), ("error", "0")],
+                    Content::None,
+                ),
+                Node::new("registration", &[], Content::Bytes(registration_id.to_be_bytes().to_vec())),
+            ];
+            if count > 1 {
+                content.push(self.retry_keys().await?);
+            }
+            socket.send(Node::new("receipt", &attrs, Content::Nodes(content))).await?;
+            info!(id, count, "sent retry receipt");
+        } else {
+            self.retries.lock().unwrap_or_else(|poisoned| poisoned.into_inner()).remove(retry_key);
+        }
+        let mut nack = ack_node(node, Some(&me.id));
+        nack.attrs.push(("error".into(), "500".into()));
+        socket.send(nack).await?;
+        Ok(())
+    }
+
+    async fn retry_keys(&self) -> Result<Node, ClientError> {
+        let (pre_key, creds) = {
+            let _upload = self.upload_lock.lock().await;
+            let mut pre_keys = self.reserve_pre_keys(1).await?;
+            (pre_keys.pop(), self.creds.lock().await.clone())
+        };
+        let (id, key_pair) = pre_key.ok_or(SignalError::MissingPreKey(creds.first_unuploaded_pre_key_id))?;
+        let mut keys = vec![
+            Node::new("type", &[], Content::Bytes(vec![5])),
+            Node::new("identity", &[], Content::Bytes(creds.signed_identity_key.public.to_vec())),
+            Node::new(
+                "key",
+                &[],
+                Content::Nodes(vec![
+                    Node::new("id", &[], Content::Bytes(id.to_be_bytes()[1..].to_vec())),
+                    Node::new("value", &[], Content::Bytes(key_pair.public.to_vec())),
+                ]),
+            ),
+            prekeys::signed_pre_key_node(&creds.signed_pre_key),
+        ];
+        if let Some(account) = creds.account {
+            keys.push(Node::new("device-identity", &[], Content::Bytes(account)));
+        }
+        Ok(Node::new("keys", &[], Content::Nodes(keys)))
+    }
+
+    async fn reserve_pre_keys(&self, count: u32) -> Result<Vec<(u32, KeyPair)>, ClientError> {
+        let mut creds = self.creds.lock().await;
+        let plan = prekeys::plan(&creds, count);
+        let new_entries = plan
+            .new_keys
+            .iter()
+            .map(|(id, key_pair)| Ok((id.to_string(), Some(serde_json::to_vec(key_pair)?))))
+            .collect::<Result<Vec<_>, serde_json::Error>>()?;
+        self.store.set(prekeys::STORE_KIND, new_entries).await?;
+        creds.next_pre_key_id = plan.next_pre_key_id;
+        creds.first_unuploaded_pre_key_id = plan.first_unuploaded_pre_key_id;
+        creds.save(&self.creds_path).await?;
+        let found = self.store.get(prekeys::STORE_KIND, plan.upload_range.clone().map(|id| id.to_string()).collect()).await?;
+        let mut pre_keys = Vec::with_capacity(found.len());
+        for id in plan.upload_range {
+            if let Some(bytes) = found.get(&id.to_string()) {
+                pre_keys.push((id, serde_json::from_slice::<KeyPair>(bytes)?));
+            }
+        }
+        Ok(pre_keys)
     }
 
     async fn local_keys(&self) -> (KeyPair, u32, KeyPair) {
@@ -350,7 +465,7 @@ impl Client {
         let socket = self.socket()?;
         let chat_parts = jid::parse(chat).ok_or_else(|| ClientError::InvalidJid(chat.to_owned()))?;
         if chat_parts.server == "g.us" {
-            return Err(ClientError::UnsupportedEncryption("group sending".into()));
+            return self.relay_group(&socket, chat, message, id, me).await;
         }
         let own_pn = message::user_of(&me.id).ok_or_else(|| ClientError::InvalidJid(me.id.clone()))?;
         let own_lid = me.lid.as_deref().and_then(message::user_of);
@@ -359,52 +474,178 @@ impl Client {
             _ => format!("{own_pn}@s.whatsapp.net"),
         };
         let devices = usync_devices(&socket, &[sender_identity, jid::format(chat_parts.user, chat_parts.server, None)]).await?;
-        let recipients: Vec<(String, bool)> = devices
+        let own_message = message::device_sent(chat, message);
+        let recipients: Vec<(String, &Message)> = devices
             .into_iter()
-            .filter(|device| *device != me.id && Some(device.as_str()) != me.lid.as_deref())
+            .filter(|device| !is_own_device(device, me))
             .map(|device| {
                 let user = message::user_of(&device).unwrap_or_default();
                 let own = user == own_pn || own_lid.as_deref() == Some(user.as_str());
-                (device, own)
+                (device, if own { &own_message } else { message })
             })
             .collect();
-        self.assert_sessions(&socket, recipients.iter().map(|(device, _)| device.as_str())).await?;
-
-        let own_message = message::device_sent(chat, message);
-        let (identity, registration_id, signed_pre_key) = self.local_keys().await;
-        let local = LocalIdentity { identity: &identity, registration_id, signed_pre_key: &signed_pre_key };
-        let mut participants = Vec::with_capacity(recipients.len());
-        let mut include_identity = false;
-        {
-            let _guard = self.signal_lock.lock().await;
-            for (device, own) in &recipients {
-                let plaintext = message::pad(&if *own { &own_message } else { message }.encode_to_vec());
-                match self.encrypt_for(device, &plaintext, &local).await {
-                    Ok(ciphertext) => {
-                        include_identity |= matches!(ciphertext, signal::Ciphertext::PreKey(_));
-                        participants.push(Node::new(
-                            "to",
-                            &[("jid", device)],
-                            Content::Nodes(vec![Node::new(
-                                "enc",
-                                &[("v", "2"), ("type", ciphertext.kind())],
-                                Content::Bytes(ciphertext.bytes().to_vec()),
-                            )]),
-                        ));
-                    }
-                    Err(error) => warn!(%error, device, "failed to encrypt for device"),
-                }
-            }
-        }
+        let (participants, include_identity) = self.encrypt_participants(&socket, &recipients).await?;
         if participants.is_empty() {
             return Err(ClientError::NoRecipients);
         }
         let mut content = vec![Node::new("participants", &[], Content::Nodes(participants))];
-        if include_identity && let Some(account) = self.creds.lock().await.account.clone() {
-            content.push(Node::new("device-identity", &[], Content::Bytes(account)));
-        }
+        self.push_device_identity(&mut content, include_identity).await;
         socket.send(Node::new("message", &[("id", id), ("to", chat), ("type", "text")], Content::Nodes(content))).await?;
         debug!(id, chat, devices = recipients.len(), "message relayed");
+        Ok(())
+    }
+
+    async fn relay_group(&self, socket: &SocketHandle, group: &str, message: &Message, id: &str, me: &Me) -> Result<(), ClientError> {
+        let metadata = socket
+            .query(Node::new(
+                "iq",
+                &[("type", "get"), ("xmlns", "w:g2"), ("to", group)],
+                Content::Nodes(vec![Node::new("query", &[("request", "interactive")], Content::None)]),
+            ))
+            .await?;
+        let group_node = metadata.child("group").ok_or_else(|| ClientError::InvalidJid(group.to_owned()))?;
+        let addressing_mode = if group_node.attr("addressing_mode") == Some("lid") { "lid" } else { "pn" };
+        let expiration = group_node.child("ephemeral").and_then(|ephemeral| ephemeral.attr("expiration")).map(str::to_owned);
+        let members: Vec<String> = group_node
+            .children()
+            .iter()
+            .filter(|child| child.tag == "participant")
+            .filter_map(|participant| participant.attr("jid").map(str::to_owned))
+            .collect();
+        let devices: Vec<String> =
+            usync_devices(socket, &members).await?.into_iter().filter(|device| !is_own_device(device, me)).collect();
+        let sender_identity = match (&me.lid, addressing_mode) {
+            (Some(lid), "lid") => lid.clone(),
+            _ => me.id.clone(),
+        };
+        let sender_name =
+            group::sender_key_name(group, &sender_identity).ok_or_else(|| ClientError::InvalidJid(sender_identity.clone()))?;
+
+        let (distribution, ciphertext) = {
+            let _guard = self.signal_lock.lock().await;
+            let mut record = self.load_sender_key(&sender_name).await?;
+            let distribution = record.distribution_message();
+            let ciphertext = record.encrypt(&message::pad(&message.encode_to_vec()))?;
+            self.store_sender_key(&sender_name, &record).await?;
+            (distribution, ciphertext)
+        };
+
+        let mut memory = self.load_sender_key_memory(group).await?;
+        let needs_key: Vec<String> = devices
+            .into_iter()
+            .filter(|device| !memory.contains(device))
+            .filter(|device| jid::parse(device).is_some_and(|parts| !parts.server.starts_with("hosted") && parts.device != Some(99)))
+            .collect();
+        let distribution_message = Message {
+            sender_key_distribution_message: Some(crate::proto::message::SenderKeyDistributionMessage {
+                group_id: Some(group.to_owned()),
+                axolotl_sender_key_distribution_message: Some(distribution),
+            }),
+            ..Default::default()
+        };
+        let recipients: Vec<(String, &Message)> = needs_key.iter().map(|device| (device.clone(), &distribution_message)).collect();
+        let (participants, include_identity) = self.encrypt_participants(socket, &recipients).await?;
+        memory.extend(participants.iter().filter_map(|participant| participant.attr("jid").map(str::to_owned)));
+
+        let mut content = vec![Node::new("enc", &[("v", "2"), ("type", "skmsg")], Content::Bytes(ciphertext))];
+        if !participants.is_empty() {
+            content.push(Node::new("participants", &[], Content::Nodes(participants)));
+        }
+        self.push_device_identity(&mut content, include_identity).await;
+        let mut attrs = vec![("id", id), ("to", group), ("type", "text"), ("addressing_mode", addressing_mode)];
+        if let Some(expiration) = expiration.as_deref() {
+            attrs.push(("expiration", expiration));
+        }
+        socket.send(Node::new("message", &attrs, Content::Nodes(content))).await?;
+        self.store_sender_key_memory(group, &memory).await?;
+        debug!(id, group, new_key_devices = needs_key.len(), "group message relayed");
+        Ok(())
+    }
+
+    async fn encrypt_participants(
+        &self,
+        socket: &SocketHandle,
+        recipients: &[(String, &Message)],
+    ) -> Result<(Vec<Node>, bool), ClientError> {
+        if recipients.is_empty() {
+            return Ok((Vec::new(), false));
+        }
+        self.assert_sessions(socket, recipients.iter().map(|(device, _)| device.as_str())).await?;
+        let (identity, registration_id, signed_pre_key) = self.local_keys().await;
+        let local = LocalIdentity { identity: &identity, registration_id, signed_pre_key: &signed_pre_key };
+        let mut participants = Vec::with_capacity(recipients.len());
+        let mut include_identity = false;
+        let _guard = self.signal_lock.lock().await;
+        for (device, message) in recipients {
+            match self.encrypt_for(device, &message::pad(&message.encode_to_vec()), &local).await {
+                Ok(ciphertext) => {
+                    include_identity |= matches!(ciphertext, signal::Ciphertext::PreKey(_));
+                    participants.push(Node::new(
+                        "to",
+                        &[("jid", device)],
+                        Content::Nodes(vec![Node::new(
+                            "enc",
+                            &[("v", "2"), ("type", ciphertext.kind())],
+                            Content::Bytes(ciphertext.bytes().to_vec()),
+                        )]),
+                    ));
+                }
+                Err(error) => warn!(%error, device, "failed to encrypt for device"),
+            }
+        }
+        Ok((participants, include_identity))
+    }
+
+    async fn push_device_identity(&self, content: &mut Vec<Node>, include: bool) {
+        if include && let Some(account) = self.creds.lock().await.account.clone() {
+            content.push(Node::new("device-identity", &[], Content::Bytes(account)));
+        }
+    }
+
+    async fn load_sender_key(&self, name: &str) -> Result<SenderKeyRecord, ClientError> {
+        match self.store.get(SENDER_KEY_KIND, vec![name.to_owned()]).await?.remove(name) {
+            Some(bytes) => Ok(serde_json::from_slice(&bytes)?),
+            None => Ok(SenderKeyRecord::default()),
+        }
+    }
+
+    async fn store_sender_key(&self, name: &str, record: &SenderKeyRecord) -> Result<(), ClientError> {
+        Ok(self.store.set(SENDER_KEY_KIND, vec![(name.to_owned(), Some(serde_json::to_vec(record)?))]).await?)
+    }
+
+    async fn load_sender_key_memory(&self, group: &str) -> Result<BTreeSet<String>, ClientError> {
+        match self.store.get(SENDER_KEY_MEMORY_KIND, vec![group.to_owned()]).await?.remove(group) {
+            Some(bytes) => Ok(serde_json::from_slice(&bytes)?),
+            None => Ok(BTreeSet::new()),
+        }
+    }
+
+    async fn store_sender_key_memory(&self, group: &str, memory: &BTreeSet<String>) -> Result<(), ClientError> {
+        Ok(self.store.set(SENDER_KEY_MEMORY_KIND, vec![(group.to_owned(), Some(serde_json::to_vec(memory)?))]).await?)
+    }
+
+    async fn decrypt_group(&self, group: &str, author: &str, ciphertext: &[u8]) -> Result<Vec<u8>, ClientError> {
+        let name = group::sender_key_name(group, author).ok_or_else(|| ClientError::InvalidJid(author.to_owned()))?;
+        let _guard = self.signal_lock.lock().await;
+        let mut record = self.load_sender_key(&name).await?;
+        let plaintext = record.decrypt(ciphertext)?;
+        self.store_sender_key(&name, &record).await?;
+        Ok(plaintext)
+    }
+
+    async fn process_distribution(&self, author: &str, message: &Message) -> Result<(), ClientError> {
+        let Some(distribution) = &message.sender_key_distribution_message else { return Ok(()) };
+        let (Some(group), Some(serialized)) =
+            (distribution.group_id.as_deref(), distribution.axolotl_sender_key_distribution_message.as_deref())
+        else {
+            return Ok(());
+        };
+        let name = group::sender_key_name(group, author).ok_or_else(|| ClientError::InvalidJid(author.to_owned()))?;
+        let _guard = self.signal_lock.lock().await;
+        let mut record = self.load_sender_key(&name).await?;
+        record.process_distribution(serialized)?;
+        self.store_sender_key(&name, &record).await?;
+        debug!(name, "processed sender key distribution");
         Ok(())
     }
 
@@ -483,28 +724,8 @@ impl Client {
 
     async fn upload_pre_keys(&self, socket: &SocketHandle, count: u32) -> Result<usize, ClientError> {
         let _upload = self.upload_lock.lock().await;
-        let node = {
-            let mut creds = self.creds.lock().await;
-            let plan = prekeys::plan(&creds, count);
-            let new_entries = plan
-                .new_keys
-                .iter()
-                .map(|(id, key_pair)| Ok((id.to_string(), Some(serde_json::to_vec(key_pair)?))))
-                .collect::<Result<Vec<_>, serde_json::Error>>()?;
-            self.store.set(prekeys::STORE_KIND, new_entries).await?;
-            creds.next_pre_key_id = plan.next_pre_key_id;
-            creds.first_unuploaded_pre_key_id = plan.first_unuploaded_pre_key_id;
-            creds.save(&self.creds_path).await?;
-
-            let found = self.store.get(prekeys::STORE_KIND, plan.upload_range.clone().map(|id| id.to_string()).collect()).await?;
-            let mut pre_keys = Vec::with_capacity(found.len());
-            for id in plan.upload_range {
-                if let Some(bytes) = found.get(&id.to_string()) {
-                    pre_keys.push((id, serde_json::from_slice::<KeyPair>(bytes)?));
-                }
-            }
-            prekeys::upload_node(&creds, &pre_keys)
-        };
+        let pre_keys = self.reserve_pre_keys(count).await?;
+        let node = prekeys::upload_node(&*self.creds.lock().await, &pre_keys);
         let uploaded = node.child("list").map_or(0, |list| list.children().len());
         let mut attempt = 0;
         loop {
@@ -520,6 +741,10 @@ impl Client {
             }
         }
     }
+}
+
+fn is_own_device(device: &str, me: &Me) -> bool {
+    device == me.id || Some(device) == me.lid.as_deref()
 }
 
 fn log_upload(result: Result<usize, ClientError>) {

@@ -2,6 +2,7 @@ pub mod auth;
 pub mod binary;
 pub mod client;
 pub mod crypto;
+pub mod group;
 pub mod message;
 pub mod noise;
 pub mod pairing;
