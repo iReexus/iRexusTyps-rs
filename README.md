@@ -14,9 +14,7 @@
 
 **iRexusTyps-rs** is a native Rust implementation of the **WhatsApp Web multi-device protocol**: a
 **Baileys alternative written in Rust** for building WhatsApp bots and automation without Node.js
-or a JavaScript bridge. It is the Rust successor of
-[iRexusTyps](https://github.com/iReexus/iRexusTyps), a fork of
-[Baileys](https://github.com/WhiskeySockets/Baileys) (WhiskeySockets).
+or a JavaScript bridge.
 
 Every layer of the stack is implemented in this crate on top of audited primitives
 (curve25519-dalek, RustCrypto AES-GCM/AES-CBC/HKDF/HMAC/SHA-2, rustls): the Noise XX handshake,
@@ -131,17 +129,18 @@ privacy tokens, calls, newsletters, sender key rotation when a member leaves.
 
 `oracle/` holds development-only Node scripts that run the original Baileys and libsignal code to
 produce the reference vectors under `tests/vectors/`. The runtime crate never needs Node.
+`$BAILEYS` is a local checkout of Baileys with its dependencies installed.
 
 ```sh
-node oracle/gen-tokens.mjs ../iRexusTyps/lib src/binary/tokens.rs
-node oracle/gen-binary-vectors.mjs ../iRexusTyps/lib tests/vectors/binary.json
-node oracle/gen-noise-vectors.mjs ../iRexusTyps/lib tests/vectors/noise.json
-node oracle/gen-pairing-vectors.mjs ../iRexusTyps/lib tests/vectors/pairing.json
-node oracle/gen-prekey-vectors.mjs ../iRexusTyps/lib tests/vectors/prekeys.json
-node oracle/gen-signal-vectors.mjs ../iRexusTyps tests/vectors/signal.json
-node oracle/gen-group-vectors.mjs ../iRexusTyps/lib tests/vectors/group.json
-node oracle/gen-media-vectors.mjs ../iRexusTyps/lib tests/vectors/media.json
-node oracle/gen-appstate-vectors.mjs ../iRexusTyps/lib tests/vectors/appstate.json
+node oracle/gen-tokens.mjs $BAILEYS/lib src/binary/tokens.rs
+node oracle/gen-binary-vectors.mjs $BAILEYS/lib tests/vectors/binary.json
+node oracle/gen-noise-vectors.mjs $BAILEYS/lib tests/vectors/noise.json
+node oracle/gen-pairing-vectors.mjs $BAILEYS/lib tests/vectors/pairing.json
+node oracle/gen-prekey-vectors.mjs $BAILEYS/lib tests/vectors/prekeys.json
+node oracle/gen-signal-vectors.mjs $BAILEYS tests/vectors/signal.json
+node oracle/gen-group-vectors.mjs $BAILEYS/lib tests/vectors/group.json
+node oracle/gen-media-vectors.mjs $BAILEYS/lib tests/vectors/media.json
+node oracle/gen-appstate-vectors.mjs $BAILEYS/lib tests/vectors/appstate.json
 cargo test
 ```
 
@@ -152,7 +151,7 @@ are always verified.
 
 - The WhatsApp Web version is passed to `Client::start`. `payload::DEFAULT_WA_VERSION` tracks
   the value published in Baileys master; a server `<failure reason="405">` means it must be bumped.
-- `proto/WAProto.proto` is copied from iRexusTyps and compiled at build time with prost and
+- `proto/WAProto.proto` is taken from Baileys and compiled at build time with prost and
   protox (no `protoc` needed). The upstream file declares `proto3` but its content is proto2
   (23 enums start at non-zero values), so this copy declares `proto2` and labels the 27
   previously unlabeled fields `optional`.
