@@ -129,8 +129,10 @@ anyone with these files can act as your linked device.
 
 | Pairing code login (phone number, 8 character code) | done, live check pending | Baileys crockford, PBKDF2 and AES-CTR values; simulated primary handshake |
 
-Not implemented yet: privacy tokens, newsletters, polls, sender key rotation
-when a member leaves.
+| Privacy tokens: stored from notifications, attached to 1:1 messages within the 28 day window | done, live check pending | unit tests |
+| Own sender key rotation when a member leaves or is removed | done | |
+
+Not implemented yet: issuing our own privacy tokens, newsletters, polls.
 
 ## How parity is verified
 

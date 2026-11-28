@@ -43,6 +43,7 @@ const APP_STATE_KEY_KIND: &str = "app-state-sync-key";
 const APP_STATE_VERSION_KIND: &str = "app-state-sync-version";
 const LID_TO_PN_KIND: &str = "lid-to-pn";
 const COMPANION_DISPLAY: &str = "Chrome (Mac OS)";
+const TCTOKEN_KIND: &str = "tctoken";
 const PN_TO_LID_KIND: &str = "pn-to-lid";
 const MAX_APP_STATE_ROUNDS: u32 = 16;
 const HTTP_TIMEOUT: Duration = Duration::from_secs(120);
@@ -265,6 +266,9 @@ impl Client {
                 Event::Node(node) if node.tag == "notification" => {
                     self.handle_notification(&socket, &node).await;
                     for event in groups::parse_participants_notification(&node) {
+                        if matches!(event.action, groups::ParticipantAction::Remove | groups::ParticipantAction::Leave) {
+                            self.rotate_sender_key(&event.group).await;
+                        }
                         if events.send(ClientEvent::GroupParticipants(event)).await.is_err() {
                             break;
                         }
@@ -297,6 +301,9 @@ impl Client {
     }
 
     async fn handle_notification(&self, socket: &SocketHandle, node: &Node) {
+        if node.attr("type") == Some("privacy_token") {
+            self.store_privacy_tokens(node).await;
+        }
         if node.attr("type") == Some("link_code_companion_reg")
             && let Err(error) = self.finish_pairing_code(socket, node).await
         {
@@ -738,6 +745,54 @@ impl Client {
         Ok(())
     }
 
+    async fn token_storage_jid(&self, jid_text: &str) -> Option<String> {
+        let parts = jid::parse(jid_text)?;
+        let normalized = jid::format(parts.user, parts.server, None);
+        if parts.server == "lid" {
+            return Some(normalized);
+        }
+        Some(self.lid_for_pn(&normalized).await.ok().flatten().unwrap_or(normalized))
+    }
+
+    async fn store_privacy_tokens(&self, node: &Node) {
+        let Some(tokens) = node.child("tokens") else { return };
+        let sender = node.attr("sender_lid").filter(|lid| lid.ends_with("@lid")).or_else(|| node.attr("from"));
+        for token in tokens.children().iter().filter(|token| token.tag == "token" && token.attr("type") == Some("trusted_contact")) {
+            let (Some(bytes), Some(timestamp)) = (token.content_bytes(), token.attr("t").and_then(|t| t.parse::<u64>().ok())) else {
+                continue;
+            };
+            let Some(storage) = (match sender.or_else(|| token.attr("jid")) {
+                Some(owner) => self.token_storage_jid(owner).await,
+                None => None,
+            }) else {
+                continue;
+            };
+            let existing = self.load_privacy_token(&storage).await;
+            if existing.as_ref().is_some_and(|(_, existing_timestamp)| *existing_timestamp > timestamp) {
+                continue;
+            }
+            let value = serde_json::json!({ "token": STANDARD.encode(bytes), "timestamp": timestamp });
+            if let Err(error) = self.store.set(TCTOKEN_KIND, vec![(storage.clone(), Some(value.to_string().into_bytes()))]).await {
+                warn!(%error, "failed to store privacy token");
+            } else {
+                debug!(jid = %storage, "stored privacy token");
+            }
+        }
+    }
+
+    async fn load_privacy_token(&self, storage: &str) -> Option<(Vec<u8>, u64)> {
+        let bytes = self.store.get(TCTOKEN_KIND, vec![storage.to_owned()]).await.ok()?.remove(storage)?;
+        let value: serde_json::Value = serde_json::from_slice(&bytes).ok()?;
+        Some((STANDARD.decode(value["token"].as_str()?).ok()?, value["timestamp"].as_u64()?))
+    }
+
+    async fn privacy_token_for(&self, chat: &str) -> Option<Vec<u8>> {
+        let storage = self.token_storage_jid(chat).await?;
+        let (token, timestamp) = self.load_privacy_token(&storage).await?;
+        let now = SystemTime::now().duration_since(UNIX_EPOCH).map_or(0, |elapsed| elapsed.as_secs());
+        (!token.is_empty() && !privacy_token_expired(timestamp, now)).then_some(token)
+    }
+
     pub async fn send_presence(&self, available: bool) -> Result<(), ClientError> {
         let me = self.me().await?;
         let name = me.name.clone().or_else(|| message::user_of(&me.id)).unwrap_or_default().replace('@', "");
@@ -1169,6 +1224,11 @@ impl Client {
         }
         let mut content = vec![Node::new("participants", &[], Content::Nodes(participants))];
         self.push_device_identity(&mut content, include_identity).await;
+        if message.protocol_message.is_none()
+            && let Some(token) = self.privacy_token_for(chat).await
+        {
+            content.push(Node::new("tctoken", &[], Content::Bytes(token)));
+        }
         let stanza_type = message::stanza_type(message);
         let mut attrs = vec![("id", id), ("to", chat), ("type", stanza_type)];
         attrs.extend_from_slice(extra);
@@ -1305,6 +1365,22 @@ impl Client {
 
     async fn store_sender_key_memory(&self, group: &str, memory: &BTreeSet<String>) -> Result<(), ClientError> {
         Ok(self.store.set(SENDER_KEY_MEMORY_KIND, vec![(group.to_owned(), Some(serde_json::to_vec(memory)?))]).await?)
+    }
+
+    async fn rotate_sender_key(&self, group: &str) {
+        let Ok(me) = self.me().await else { return };
+        let names: Vec<(String, Option<Vec<u8>>)> = [Some(me.id.as_str()), me.lid.as_deref()]
+            .into_iter()
+            .flatten()
+            .filter_map(|identity| group::sender_key_name(group, identity))
+            .map(|name| (name, None))
+            .collect();
+        let _guard = self.signal_lock.lock().await;
+        let result = self.store.set(SENDER_KEY_KIND, names).await.and(self.store.set(SENDER_KEY_MEMORY_KIND, vec![(group.to_owned(), None)]).await);
+        match result {
+            Ok(()) => info!(group, "sender key rotated after a member left"),
+            Err(error) => warn!(%error, group, "failed to rotate sender key"),
+        }
     }
 
     async fn decrypt_group(&self, group: &str, author: &str, ciphertext: &[u8]) -> Result<Vec<u8>, ClientError> {
@@ -1479,6 +1555,14 @@ fn parse_usync_lids(response: &Node) -> Vec<(String, String)> {
         .collect()
 }
 
+const TCTOKEN_BUCKET_SECONDS: u64 = 604_800;
+const TCTOKEN_BUCKETS: u64 = 4;
+
+fn privacy_token_expired(timestamp: u64, now: u64) -> bool {
+    let cutoff = (now / TCTOKEN_BUCKET_SECONDS).saturating_sub(TCTOKEN_BUCKETS - 1) * TCTOKEN_BUCKET_SECONDS;
+    timestamp < cutoff
+}
+
 fn parse_call(node: &Node) -> Option<CallEvent> {
     let info = node.children().first()?;
     Some(CallEvent {
@@ -1576,6 +1660,16 @@ mod tests {
 
         let message = Node::new("message", &[("from", "1@lid"), ("id", "7"), ("participant", "2@lid")], Content::None);
         assert_eq!(ack_node(&message, Some("62812:3@s.whatsapp.net")).attr("from"), Some("62812:3@s.whatsapp.net"));
+    }
+
+    #[test]
+    fn privacy_tokens_expire_after_the_bucketed_window() {
+        let now = 1_800_000_000;
+        let bucket_start = now / TCTOKEN_BUCKET_SECONDS * TCTOKEN_BUCKET_SECONDS;
+        let cutoff = bucket_start - 3 * TCTOKEN_BUCKET_SECONDS;
+        assert!(!privacy_token_expired(now, now));
+        assert!(!privacy_token_expired(cutoff, now));
+        assert!(privacy_token_expired(cutoff - 1, now));
     }
 
     #[test]
