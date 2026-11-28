@@ -16,6 +16,7 @@ use crate::binary::jid::{self, S_WHATSAPP_NET};
 use crate::binary::{Content, Node};
 use crate::crypto::{self, KeyPair};
 use crate::group::{self, SenderKeyRecord};
+use crate::groups;
 use crate::history;
 use crate::media::{self, MediaConn, MediaError};
 use crate::message::{self, IncomingMessage, OutgoingMedia};
@@ -80,6 +81,7 @@ pub enum ClientEvent {
     Message { message: Box<IncomingMessage>, received_at: Instant, decrypted_at: Instant },
     HistorySync(Box<HistorySync>),
     AppState(Vec<appstate::Mutation>),
+    GroupParticipants(groups::GroupParticipantsEvent),
     Node(Node),
 }
 
@@ -133,7 +135,7 @@ impl Client {
         *self.socket.lock().unwrap_or_else(|poisoned| poisoned.into_inner()) = handle;
     }
 
-    async fn me(&self) -> Result<Me, ClientError> {
+    pub async fn me(&self) -> Result<Me, ClientError> {
         self.creds.lock().await.me.clone().ok_or(ClientError::NotLoggedIn)
     }
 
@@ -220,6 +222,11 @@ impl Client {
                 }
                 Event::Node(node) if node.tag == "notification" => {
                     self.handle_notification(&socket, &node).await;
+                    for event in groups::parse_participants_notification(&node) {
+                        if events.send(ClientEvent::GroupParticipants(event)).await.is_err() {
+                            break;
+                        }
+                    }
                     ClientEvent::Node(node)
                 }
                 Event::Node(node) if node.tag == "receipt" => {
@@ -741,23 +748,83 @@ impl Client {
         let context = quoted.map(|quoted| message::quote_context(quoted, &me));
         let message = message::media_message(&media, &uploaded, &encrypted, context);
         let id = message::generate_message_id(&me.id);
-        self.relay(chat, &message, &id, &me).await?;
+        self.relay(chat, &message, &id, &me, &[]).await?;
         Ok(id)
     }
 
     pub async fn send_text(&self, chat: &str, text: &str, quoted: Option<&IncomingMessage>) -> Result<String, ClientError> {
+        self.send_text_with_mentions(chat, text, quoted, &[]).await
+    }
+
+    pub async fn send_text_with_mentions(
+        &self,
+        chat: &str,
+        text: &str,
+        quoted: Option<&IncomingMessage>,
+        mentions: &[String],
+    ) -> Result<String, ClientError> {
         let me = self.me().await?;
-        let message = message::text_message(text, quoted, &me);
+        let message = message::text_message_with_mentions(text, quoted, mentions, &me);
         let id = message::generate_message_id(&me.id);
-        self.relay(chat, &message, &id, &me).await?;
+        self.relay(chat, &message, &id, &me, &[]).await?;
         Ok(id)
     }
 
-    async fn relay(&self, chat: &str, message: &Message, id: &str, me: &Me) -> Result<(), ClientError> {
+    pub async fn send_message(&self, chat: &str, message: &Message) -> Result<String, ClientError> {
+        let me = self.me().await?;
+        let id = message::generate_message_id(&me.id);
+        self.relay(chat, message, &id, &me, &[]).await?;
+        Ok(id)
+    }
+
+    pub async fn revoke(&self, chat: &str, target: &IncomingMessage) -> Result<String, ClientError> {
+        let me = self.me().await?;
+        let is_group = jid::parse(chat).is_some_and(|parts| parts.server == "g.us");
+        let message = message::revoke_message(chat, target);
+        let edit = if is_group && !target.from_me { "8" } else { "7" };
+        let id = message::generate_message_id(&me.id);
+        self.relay(chat, &message, &id, &me, &[("edit", edit)]).await?;
+        Ok(id)
+    }
+
+    async fn group_query(&self, group: &str, kind: &str, content: Vec<Node>) -> Result<Node, ClientError> {
+        Ok(self
+            .socket()?
+            .query(Node::new("iq", &[("type", kind), ("xmlns", "w:g2"), ("to", group)], Content::Nodes(content)))
+            .await?)
+    }
+
+    pub async fn group_metadata(&self, group: &str) -> Result<groups::GroupMetadata, ClientError> {
+        let response = self.group_query(group, "get", vec![Node::new("query", &[("request", "interactive")], Content::None)]).await?;
+        groups::parse_metadata(&response).ok_or_else(|| ClientError::InvalidJid(group.to_owned()))
+    }
+
+    pub async fn group_participants_update(
+        &self,
+        group: &str,
+        participants: &[String],
+        action: groups::ParticipantAction,
+    ) -> Result<Vec<groups::ParticipantResult>, ClientError> {
+        let nodes = participants.iter().map(|participant| Node::new("participant", &[("jid", participant)], Content::None)).collect();
+        let response = self.group_query(group, "set", vec![Node::new(action.tag(), &[], Content::Nodes(nodes))]).await?;
+        Ok(groups::parse_participant_results(&response, action))
+    }
+
+    pub async fn group_setting_update(&self, group: &str, setting: &str) -> Result<(), ClientError> {
+        self.group_query(group, "set", vec![Node::new(setting, &[], Content::None)]).await?;
+        Ok(())
+    }
+
+    pub async fn group_invite_code(&self, group: &str) -> Result<Option<String>, ClientError> {
+        let response = self.group_query(group, "get", vec![Node::new("invite", &[], Content::None)]).await?;
+        Ok(response.child("invite").and_then(|invite| invite.attr("code")).map(str::to_owned))
+    }
+
+    async fn relay(&self, chat: &str, message: &Message, id: &str, me: &Me, extra: &[(&str, &str)]) -> Result<(), ClientError> {
         let socket = self.socket()?;
         let chat_parts = jid::parse(chat).ok_or_else(|| ClientError::InvalidJid(chat.to_owned()))?;
         if chat_parts.server == "g.us" {
-            return self.relay_group(&socket, chat, message, id, me).await;
+            return self.relay_group(&socket, chat, message, id, me, extra).await;
         }
         let own_pn = message::user_of(&me.id).ok_or_else(|| ClientError::InvalidJid(me.id.clone()))?;
         let own_lid = me.lid.as_deref().and_then(message::user_of);
@@ -784,28 +851,26 @@ impl Client {
         let mut content = vec![Node::new("participants", &[], Content::Nodes(participants))];
         self.push_device_identity(&mut content, include_identity).await;
         let stanza_type = if mediatype.is_some() { "media" } else { "text" };
-        socket.send(Node::new("message", &[("id", id), ("to", chat), ("type", stanza_type)], Content::Nodes(content))).await?;
+        let mut attrs = vec![("id", id), ("to", chat), ("type", stanza_type)];
+        attrs.extend_from_slice(extra);
+        socket.send(Node::new("message", &attrs, Content::Nodes(content))).await?;
         debug!(id, chat, devices = recipients.len(), "message relayed");
         Ok(())
     }
 
-    async fn relay_group(&self, socket: &SocketHandle, group: &str, message: &Message, id: &str, me: &Me) -> Result<(), ClientError> {
-        let metadata = socket
-            .query(Node::new(
-                "iq",
-                &[("type", "get"), ("xmlns", "w:g2"), ("to", group)],
-                Content::Nodes(vec![Node::new("query", &[("request", "interactive")], Content::None)]),
-            ))
-            .await?;
-        let group_node = metadata.child("group").ok_or_else(|| ClientError::InvalidJid(group.to_owned()))?;
-        let addressing_mode = if group_node.attr("addressing_mode") == Some("lid") { "lid" } else { "pn" };
-        let expiration = group_node.child("ephemeral").and_then(|ephemeral| ephemeral.attr("expiration")).map(str::to_owned);
-        let members: Vec<String> = group_node
-            .children()
-            .iter()
-            .filter(|child| child.tag == "participant")
-            .filter_map(|participant| participant.attr("jid").map(str::to_owned))
-            .collect();
+    async fn relay_group(
+        &self,
+        socket: &SocketHandle,
+        group: &str,
+        message: &Message,
+        id: &str,
+        me: &Me,
+        extra: &[(&str, &str)],
+    ) -> Result<(), ClientError> {
+        let metadata = self.group_metadata(group).await?;
+        let addressing_mode = if metadata.addressing_mode == "lid" { "lid" } else { "pn" };
+        let expiration = metadata.ephemeral.map(|seconds| seconds.to_string());
+        let members: Vec<String> = metadata.participants.iter().map(|participant| participant.jid.clone()).collect();
         let devices: Vec<String> =
             usync_devices(socket, &members).await?.into_iter().filter(|device| !is_own_device(device, me)).collect();
         let sender_identity = match (&me.lid, addressing_mode) {
@@ -856,6 +921,7 @@ impl Client {
         if let Some(expiration) = expiration.as_deref() {
             attrs.push(("expiration", expiration));
         }
+        attrs.extend_from_slice(extra);
         socket.send(Node::new("message", &attrs, Content::Nodes(content))).await?;
         self.store_sender_key_memory(group, &memory).await?;
         debug!(id, group, new_key_devices = needs_key.len(), "group message relayed");

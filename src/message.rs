@@ -8,9 +8,10 @@ use crate::binary::{Content, Node};
 use crate::crypto;
 use crate::media::{Encrypted, Uploaded};
 use crate::proto::message::{
-    AudioMessage, DeviceSentMessage, DocumentMessage, ExtendedTextMessage, ImageMessage, StickerMessage, VideoMessage,
+    AudioMessage, DeviceSentMessage, DocumentMessage, ExtendedTextMessage, ImageMessage, ProtocolMessage, StickerMessage, VideoMessage,
+    protocol_message,
 };
-use crate::proto::{ContextInfo, Message};
+use crate::proto::{ContextInfo, Message, MessageKey};
 
 #[derive(Debug, Clone)]
 pub struct IncomingMessage {
@@ -134,16 +135,83 @@ pub fn quote_context(quoted: &IncomingMessage, me: &Me) -> ContextInfo {
 }
 
 pub fn text_message(text: &str, quoted: Option<&IncomingMessage>, me: &Me) -> Message {
-    match quoted {
-        None => Message { conversation: Some(text.to_owned()), ..Default::default() },
-        Some(quoted) => Message {
-            extended_text_message: Some(Box::new(ExtendedTextMessage {
-                text: Some(text.to_owned()),
-                context_info: Some(Box::new(quote_context(quoted, me))),
-                ..Default::default()
-            })),
+    text_message_with_mentions(text, quoted, &[], me)
+}
+
+pub fn text_message_with_mentions(text: &str, quoted: Option<&IncomingMessage>, mentions: &[String], me: &Me) -> Message {
+    if quoted.is_none() && mentions.is_empty() {
+        return Message { conversation: Some(text.to_owned()), ..Default::default() };
+    }
+    let mut context = quoted.map(|quoted| quote_context(quoted, me)).unwrap_or_default();
+    context.mentioned_jid = mentions.to_vec();
+    Message {
+        extended_text_message: Some(Box::new(ExtendedTextMessage {
+            text: Some(text.to_owned()),
+            context_info: Some(Box::new(context)),
             ..Default::default()
-        },
+        })),
+        ..Default::default()
+    }
+}
+
+pub fn revoke_message(chat: &str, target: &IncomingMessage) -> Message {
+    let is_group = jid::parse(chat).is_some_and(|parts| parts.server == "g.us");
+    Message {
+        protocol_message: Some(Box::new(ProtocolMessage {
+            key: Some(MessageKey {
+                remote_jid: Some(chat.to_owned()),
+                from_me: Some(target.from_me),
+                id: Some(target.id.clone()),
+                participant: (is_group && !target.from_me).then(|| target.sender.clone()),
+            }),
+            r#type: Some(protocol_message::Type::Revoke as i32),
+            ..Default::default()
+        })),
+        ..Default::default()
+    }
+}
+
+impl IncomingMessage {
+    pub fn context_info(&self) -> Option<&ContextInfo> {
+        let message = &self.message;
+        message
+            .extended_text_message
+            .as_ref()
+            .and_then(|inner| inner.context_info.as_deref())
+            .or_else(|| message.image_message.as_ref().and_then(|inner| inner.context_info.as_deref()))
+            .or_else(|| message.video_message.as_ref().and_then(|inner| inner.context_info.as_deref()))
+            .or_else(|| message.sticker_message.as_ref().and_then(|inner| inner.context_info.as_deref()))
+            .or_else(|| message.document_message.as_ref().and_then(|inner| inner.context_info.as_deref()))
+            .or_else(|| message.audio_message.as_ref().and_then(|inner| inner.context_info.as_deref()))
+    }
+
+    pub fn mentions(&self) -> &[String] {
+        self.context_info().map_or(&[], |context| context.mentioned_jid.as_slice())
+    }
+
+    pub fn quoted(&self) -> Option<IncomingMessage> {
+        let context = self.context_info()?;
+        Some(IncomingMessage {
+            id: context.stanza_id.clone()?,
+            chat: self.chat.clone(),
+            sender: context.participant.clone().unwrap_or_else(|| self.chat.clone()),
+            from_me: false,
+            category: None,
+            push_name: None,
+            timestamp: 0,
+            offline: false,
+            message: context.quoted_message.as_deref().cloned()?,
+        })
+    }
+
+    pub fn caption(&self) -> Option<&str> {
+        let message = &self.message;
+        message
+            .image_message
+            .as_ref()
+            .and_then(|inner| inner.caption.as_deref())
+            .or_else(|| message.video_message.as_ref().and_then(|inner| inner.caption.as_deref()))
+            .or_else(|| message.document_message.as_ref().and_then(|inner| inner.caption.as_deref()))
     }
 }
 

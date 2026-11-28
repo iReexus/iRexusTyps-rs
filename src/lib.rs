@@ -4,6 +4,7 @@ pub mod binary;
 pub mod client;
 pub mod crypto;
 pub mod group;
+pub mod groups;
 pub mod history;
 pub mod media;
 pub mod message;
