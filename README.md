@@ -157,15 +157,6 @@ are always verified.
   (23 enums start at non-zero values), so this copy declares `proto2` and labels the 27
   previously unlabeled fields `optional`.
 
-## Related projects
-
-- [Baileys](https://github.com/WhiskeySockets/Baileys): the TypeScript WhatsApp Web library this
-  work is based on.
-- [iRexusTyps](https://github.com/iReexus/iRexusTyps): the Baileys fork this crate replaces.
-- [whatsapp-rust](https://github.com/oxidezap/whatsapp-rust) and
-  [whatsmeow](https://github.com/tulir/whatsmeow): other independent implementations of the
-  same protocol, in Rust and Go.
-
 ## Disclaimer
 
 This project is not affiliated with, endorsed by or connected to WhatsApp or Meta. "WhatsApp" is
