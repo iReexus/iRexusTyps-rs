@@ -1,0 +1,73 @@
+<svg xmlns="http://www.w3.org/2000/svg" width="960" height="620" viewBox="0 0 960 620" role="img" aria-labelledby="title desc">
+  <title id="title">iRexusTyps-rs architecture</title>
+  <desc id="desc">Layered architecture: application, client, Signal layer, binary codec and protobuf, Noise transport, WebSocket over TLS, plus media and key store side services</desc>
+  <rect width="960" height="620" rx="18" fill="#0d1526"/>
+  <g font-family="Segoe UI, Inter, Helvetica, Arial, sans-serif">
+    <g>
+      <rect x="40" y="32" width="620" height="64" rx="12" fill="#1b2a47" stroke="#3a5689"/>
+      <text x="350" y="60" text-anchor="middle" fill="#f5f7fb" font-size="20" font-weight="600">Your bot or application</text>
+      <text x="350" y="82" text-anchor="middle" fill="#93a5c7" font-size="14">ClientEvent stream, send_text, send_media, revoke</text>
+    </g>
+    <g>
+      <rect x="40" y="120" width="620" height="76" rx="12" fill="#14324a" stroke="#2f7fb3"/>
+      <text x="350" y="150" text-anchor="middle" fill="#f5f7fb" font-size="20" font-weight="600">client.rs</text>
+      <text x="350" y="174" text-anchor="middle" fill="#9ccbe8" font-size="14">pairing, login, reconnect, receipts, retries, groups, history sync, app state sync</text>
+    </g>
+    <g>
+      <rect x="40" y="220" width="196" height="88" rx="12" fill="#2b1f43" stroke="#7a5cc4"/>
+      <text x="138" y="254" text-anchor="middle" fill="#f5f7fb" font-size="17" font-weight="600">signal.rs</text>
+      <text x="138" y="276" text-anchor="middle" fill="#c8b8ef" font-size="13">X3DH, Double Ratchet</text>
+      <text x="138" y="294" text-anchor="middle" fill="#c8b8ef" font-size="13">pkmsg / msg</text>
+      <rect x="252" y="220" width="196" height="88" rx="12" fill="#2b1f43" stroke="#7a5cc4"/>
+      <text x="350" y="254" text-anchor="middle" fill="#f5f7fb" font-size="17" font-weight="600">group.rs</text>
+      <text x="350" y="276" text-anchor="middle" fill="#c8b8ef" font-size="13">sender keys</text>
+      <text x="350" y="294" text-anchor="middle" fill="#c8b8ef" font-size="13">skmsg, distribution</text>
+      <rect x="464" y="220" width="196" height="88" rx="12" fill="#2b1f43" stroke="#7a5cc4"/>
+      <text x="562" y="254" text-anchor="middle" fill="#f5f7fb" font-size="17" font-weight="600">appstate.rs</text>
+      <text x="562" y="276" text-anchor="middle" fill="#c8b8ef" font-size="13">LTHash, syncd patches</text>
+      <text x="562" y="294" text-anchor="middle" fill="#c8b8ef" font-size="13">mutation MACs</text>
+    </g>
+    <g>
+      <rect x="40" y="332" width="302" height="72" rx="12" fill="#3a2a14" stroke="#c98a2c"/>
+      <text x="191" y="362" text-anchor="middle" fill="#f5f7fb" font-size="17" font-weight="600">binary codec</text>
+      <text x="191" y="384" text-anchor="middle" fill="#ecc890" font-size="13">tokens, JID forms, nibble/hex, zlib</text>
+      <rect x="358" y="332" width="302" height="72" rx="12" fill="#3a2a14" stroke="#c98a2c"/>
+      <text x="509" y="362" text-anchor="middle" fill="#f5f7fb" font-size="17" font-weight="600">WAProto</text>
+      <text x="509" y="384" text-anchor="middle" fill="#ecc890" font-size="13">prost + protox, no protoc</text>
+    </g>
+    <g>
+      <rect x="40" y="428" width="620" height="72" rx="12" fill="#0f3b2a" stroke="#25d366"/>
+      <text x="350" y="458" text-anchor="middle" fill="#f5f7fb" font-size="20" font-weight="600">noise.rs</text>
+      <text x="350" y="480" text-anchor="middle" fill="#8fe6b4" font-size="14">Noise_XX_25519_AESGCM_SHA256, certificate chain, framing</text>
+    </g>
+    <g>
+      <rect x="40" y="524" width="620" height="64" rx="12" fill="#1d2433" stroke="#4b5873"/>
+      <text x="350" y="552" text-anchor="middle" fill="#f5f7fb" font-size="18" font-weight="600">WebSocket over TLS</text>
+      <text x="350" y="574" text-anchor="middle" fill="#a7b2c8" font-size="14">tokio-tungstenite, rustls, wss://web.whatsapp.com/ws/chat</text>
+    </g>
+    <g>
+      <rect x="700" y="120" width="220" height="188" rx="12" fill="#331b24" stroke="#d0506f"/>
+      <text x="810" y="152" text-anchor="middle" fill="#f5f7fb" font-size="18" font-weight="600">media.rs</text>
+      <text x="810" y="180" text-anchor="middle" fill="#f0b3c2" font-size="13">AES-CBC + HMAC</text>
+      <text x="810" y="200" text-anchor="middle" fill="#f0b3c2" font-size="13">SHA-256 verified</text>
+      <text x="810" y="220" text-anchor="middle" fill="#f0b3c2" font-size="13">upload via media_conn</text>
+      <text x="810" y="240" text-anchor="middle" fill="#f0b3c2" font-size="13">download with size cap</text>
+      <text x="810" y="278" text-anchor="middle" fill="#a7b2c8" font-size="13">HTTPS: mmg.whatsapp.net</text>
+      <rect x="700" y="332" width="220" height="168" rx="12" fill="#1f2d24" stroke="#5a9e6f"/>
+      <text x="810" y="364" text-anchor="middle" fill="#f5f7fb" font-size="18" font-weight="600">store.rs</text>
+      <text x="810" y="392" text-anchor="middle" fill="#b7e0c3" font-size="13">SQLite (WAL)</text>
+      <text x="810" y="412" text-anchor="middle" fill="#b7e0c3" font-size="13">pre-keys, sessions</text>
+      <text x="810" y="432" text-anchor="middle" fill="#b7e0c3" font-size="13">sender keys, app state</text>
+      <text x="810" y="470" text-anchor="middle" fill="#a7b2c8" font-size="13">creds.json, atomic writes</text>
+    </g>
+    <g stroke="#5b6f96" stroke-width="2" fill="none">
+      <path d="M350 96V120"/>
+      <path d="M350 196V220"/>
+      <path d="M350 308V332"/>
+      <path d="M350 404V428"/>
+      <path d="M350 500V524"/>
+      <path d="M660 214H700"/>
+      <path d="M660 416H700"/>
+    </g>
+  </g>
+</svg>

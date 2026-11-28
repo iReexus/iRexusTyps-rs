@@ -3,7 +3,11 @@ name = "irexustyps"
 version = "0.1.0"
 edition = "2024"
 license = "MIT"
-description = "Native Rust WhatsApp Web client library, successor of the iRexusTyps Baileys fork"
+description = "Native Rust WhatsApp Web multi-device library: Noise, Signal Protocol, sender keys, media and app state sync. A Baileys alternative without Node.js."
+repository = "https://github.com/iReexus/iRexusTyps-rs"
+readme = "README.md"
+keywords = ["whatsapp", "baileys", "signal-protocol", "whatsapp-bot", "reverse-engineering"]
+categories = ["api-bindings", "network-programming", "cryptography", "asynchronous"]
 publish = false
 
 [dependencies]
