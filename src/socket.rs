@@ -19,6 +19,7 @@ use crate::auth::Creds;
 use crate::binary::{self, Content, Node};
 use crate::crypto::{self, KeyPair};
 use crate::noise::{FrameCodec, Handshake, NOISE_WA_HEADER, NoiseError, Transport};
+use crate::pairing::{self, Paired, PairingError};
 use crate::payload;
 use crate::proto::HandshakeMessage;
 use crate::proto::handshake_message::{ClientFinish, ClientHello};
@@ -61,11 +62,25 @@ pub enum SocketError {
     QrRefsExhausted,
     #[error("server terminated the stream")]
     StreamEnd,
+    #[error("pairing: {0}")]
+    Pairing(#[from] PairingError),
+    #[error("stream error {0}")]
+    StreamError(String),
+    #[error("connection failure, reason {0}")]
+    Failure(String),
+}
+
+impl SocketError {
+    pub fn is_restart_required(&self) -> bool {
+        matches!(self, Self::StreamError(code) if code == "515")
+    }
 }
 
 #[derive(Debug)]
 pub enum Event {
     Qr(String),
+    Paired(Paired),
+    Connected { lid: Option<String> },
     Node(Node),
     Closed(SocketError),
 }
@@ -163,6 +178,7 @@ struct Connection {
     epoch: u64,
     last_received: Instant,
     qr: Option<QrRotation>,
+    creds: Creds,
 }
 
 impl Connection {
@@ -190,6 +206,7 @@ impl Connection {
             epoch: 1,
             last_received: Instant::now(),
             qr: None,
+            creds: creds.clone(),
         }
     }
 
@@ -247,8 +264,19 @@ impl Connection {
     }
 
     async fn handle(&mut self, node: Node, events: &mpsc::Sender<Event>) -> Result<(), SocketError> {
-        if node.tag == "xmlstreamend" {
-            return Err(SocketError::StreamEnd);
+        match node.tag.as_str() {
+            "xmlstreamend" => return Err(SocketError::StreamEnd),
+            "stream:error" => {
+                let code = node.attr("code").or_else(|| node.children().first().map(|reason| reason.tag.as_str()));
+                return Err(SocketError::StreamError(code.unwrap_or("unknown").to_owned()));
+            }
+            "failure" => return Err(SocketError::Failure(node.attr("reason").unwrap_or("500").to_owned())),
+            "success" => {
+                self.send_passive_active().await?;
+                let lid = node.attr("lid").map(str::to_owned);
+                return emit(events, Event::Connected { lid }).await;
+            }
+            _ => {}
         }
         if node.tag == "iq" && node.attr("type") == Some("set") {
             if let Some(pair_device) = node.child("pair-device") {
@@ -267,6 +295,9 @@ impl Connection {
             }
             if node.child("pair-success").is_some() {
                 self.qr = None;
+                let paired = pairing::configure_successful_pairing(&node, &self.creds)?;
+                self.send_node(&paired.reply).await?;
+                return emit(events, Event::Paired(paired)).await;
             }
         }
         emit(events, Event::Node(node)).await
@@ -283,6 +314,16 @@ impl Connection {
         rotation.shown += 1;
         let qr = format!("{QR_PREFIX}{reference},{}", self.qr_keys);
         emit(events, Event::Qr(qr)).await
+    }
+
+    async fn send_passive_active(&mut self) -> Result<(), SocketError> {
+        let id = self.next_tag();
+        let active = Node::new(
+            "iq",
+            &[("id", &id), ("to", SERVER_JID), ("xmlns", "passive"), ("type", "set")],
+            Content::Nodes(vec![Node::new("active", &[], Content::None)]),
+        );
+        self.send_node(&active).await
     }
 
     async fn keepalive(&mut self) -> Result<(), SocketError> {

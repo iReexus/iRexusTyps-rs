@@ -2,6 +2,7 @@ pub mod auth;
 pub mod binary;
 pub mod crypto;
 pub mod noise;
+pub mod pairing;
 pub mod payload;
 pub mod socket;
 mod serde_b64;

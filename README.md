@@ -15,13 +15,15 @@ top of audited primitives (curve25519-dalek, RustCrypto AES-GCM/HKDF/SHA-2, rust
 | Server certificate chain verification | done | live server |
 | Registration ClientPayload and QR generation | done | live server returns `pair-device` refs |
 | Keepalive | done | live server answers `w:p` ping |
-| Pair success, device identity signing | next | |
-| Login with stored session, pre-key upload | planned | |
+| Pair success, ADV HMAC and account signature checks, device identity signing | done | Baileys `configureSuccessfulPairing` vectors; Rust signatures verified by libsignal |
+| Restart after pairing, login with stored session, passive active | done, awaiting live scan | |
+| Pre-key upload | next | |
 | Signal sessions, message encrypt/decrypt, sender keys | planned | |
 | Media upload/download, app state sync | planned | |
 
-Do not scan the QR yet: pair-success handling is the next milestone, so the phone will
-report a failed link.
+Pairing and login are implemented but not yet confirmed against a real phone. After linking,
+the engine only logs incoming nodes: pre-keys and Signal decryption are the next milestones,
+so it cannot read or answer messages yet.
 
 ## Try it
 
@@ -45,6 +47,7 @@ the reference vectors under `tests/vectors/`. The runtime crate never needs Node
 node oracle/gen-tokens.mjs ../iRexusTyps/lib/WABinary/constants.js src/binary/tokens.rs
 node oracle/gen-binary-vectors.mjs ../iRexusTyps/lib tests/vectors/binary.json
 node oracle/gen-noise-vectors.mjs ../iRexusTyps/lib tests/vectors/noise.json
+node oracle/gen-pairing-vectors.mjs ../iRexusTyps/lib tests/vectors/pairing.json
 cargo test
 ```
 

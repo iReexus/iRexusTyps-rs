@@ -29,6 +29,10 @@ pub struct Creds {
     #[serde(with = "crate::serde_b64")]
     pub adv_secret_key: [u8; 32],
     pub me: Option<Me>,
+    #[serde(default, with = "crate::serde_b64::option")]
+    pub account: Option<Vec<u8>>,
+    #[serde(default)]
+    pub platform: Option<String>,
 }
 
 impl Creds {
@@ -44,6 +48,8 @@ impl Creds {
             registration_id: u16::from_le_bytes(random) & 16383,
             adv_secret_key: crypto::random_bytes(),
             me: None,
+            account: None,
+            platform: None,
         }
     }
 
