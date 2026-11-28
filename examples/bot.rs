@@ -35,7 +35,7 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
             ClientEvent::Qr(_) => println!("qr ref received"),
             ClientEvent::Paired(me) => println!("paired as {}", me.id),
             ClientEvent::Connected(me) => println!("connected as {}", me.id),
-            ClientEvent::Message { message, received_at } => {
+            ClientEvent::Message { message, received_at, decrypted_at } => {
                 println!(
                     "message {} from {} in {}{}{}",
                     message.id,
@@ -47,8 +47,11 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
                 let is_resp = message.text().is_some_and(|text| text.trim().eq_ignore_ascii_case(".resp"));
                 if is_resp && !message.offline {
                     let (client, stats) = (client.clone(), Arc::clone(&stats));
-                    tokio::spawn(async move { respond(&client, &message, received_at, &stats, started).await });
+                    tokio::spawn(async move { respond(&client, &message, received_at, decrypted_at, &stats, started).await });
                 }
+            }
+            ClientEvent::HistorySync(history) => {
+                println!("history sync type {:?} chunk {:?}: {} chats", history.sync_type, history.chunk_order, history.conversations.len())
             }
             ClientEvent::Node(node) => println!("node <{}> {:?}", node.tag, node.attrs),
         }
@@ -57,16 +60,25 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
     Ok(())
 }
 
-async fn respond(client: &Client, message: &IncomingMessage, received_at: Instant, stats: &Mutex<Stats>, started: Instant) {
+async fn respond(
+    client: &Client,
+    message: &IncomingMessage,
+    received_at: Instant,
+    decrypted_at: Instant,
+    stats: &Mutex<Stats>,
+    started: Instant,
+) {
     let ping_started = Instant::now();
     let ping = client.ping().await.map_or_else(|error| format!("gagal ({error})"), |rtt| format!("{} ms", rtt.as_millis()));
     let ping_wait = ping_started.elapsed();
     let stats = *stats.lock().unwrap_or_else(|poisoned| poisoned.into_inner());
     let uptime = started.elapsed().as_secs();
-    let respond_ms = received_at.elapsed().saturating_sub(ping_wait).as_secs_f64() * 1000.0;
+    let respond_ms = decrypted_at.elapsed().saturating_sub(ping_wait).as_secs_f64() * 1000.0;
+    let pipeline_ms = received_at.elapsed().saturating_sub(ping_wait).as_secs_f64() * 1000.0;
     let text = [
         "iRexusTyps-rs (Rust)".to_owned(),
         format!("Respond time: {respond_ms:.2} ms"),
+        format!("Pipeline (frame masuk + dekripsi): {pipeline_ms:.2} ms"),
         format!("Ping server WA: {ping}"),
         format!("CPU bot: {:.1}% | CPU sistem: {:.1}%", stats.process_cpu, stats.system_cpu),
         format!(

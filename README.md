@@ -25,7 +25,9 @@ top of audited primitives (curve25519-dalek, RustCrypto AES-GCM/HKDF/SHA-2, rust
 | Sending 1:1 text: usync devices, pre-key bundles, device fan-out, own-device DSM | done, live reply delivered and read | |
 | Sender keys: group decrypt, distribution processing, group send with key fan-out | done, live group reply delivered and read | Baileys `GroupCipher` vectors both directions |
 | Retry receipts (with key bundle from the second retry), nack after retry | done | live: sender re-sent undecryptable group messages |
-| App state sync, history sync processing | next | |
+| Media download and decrypt (MAC and SHA-256 verified), media encrypt | done | Baileys `encryptedStream` vectors for 7 media types |
+| History sync download and inflate, app state sync key storage, hist_sync receipt | done, awaiting live check | |
+| App state patch decoding (LTHash, mutations), media upload | next | |
 | Media upload/download, app state sync | planned | |
 
 The example bot answers only `.resp` (respond time, WA server ping, CPU and RAM). Every other
@@ -60,6 +62,7 @@ node oracle/gen-pairing-vectors.mjs ../iRexusTyps/lib tests/vectors/pairing.json
 node oracle/gen-prekey-vectors.mjs ../iRexusTyps/lib tests/vectors/prekeys.json
 node oracle/gen-signal-vectors.mjs ../iRexusTyps tests/vectors/signal.json
 node oracle/gen-group-vectors.mjs ../iRexusTyps/lib tests/vectors/group.json
+node oracle/gen-media-vectors.mjs ../iRexusTyps/lib tests/vectors/media.json
 cargo test
 ```
 

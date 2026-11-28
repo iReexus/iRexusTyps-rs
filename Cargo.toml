@@ -19,6 +19,7 @@ hmac = "0.12"
 md-5 = "0.10"
 prost = "0.14"
 rand = "0.8"
+reqwest = { version = "0.13", default-features = false, features = ["rustls-no-provider", "http2"] }
 rusqlite = { version = "0.43", features = ["bundled"] }
 rustls = { version = "0.23", default-features = false, features = ["ring", "std", "tls12"] }
 serde = { version = "1", features = ["derive"] }

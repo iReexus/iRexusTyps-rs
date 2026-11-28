@@ -4,6 +4,8 @@ use std::path::{Path, PathBuf};
 use std::sync::Arc;
 use std::time::{Duration, Instant};
 
+use base64::Engine;
+use base64::engine::general_purpose::STANDARD;
 use prost::Message as _;
 use tokio::sync::{Mutex, mpsc};
 use tokio::task::JoinHandle;
@@ -14,9 +16,11 @@ use crate::binary::jid::{self, S_WHATSAPP_NET};
 use crate::binary::{Content, Node};
 use crate::crypto::{self, KeyPair};
 use crate::group::{self, SenderKeyRecord};
+use crate::history;
+use crate::media::{self, MediaError};
 use crate::message::{self, IncomingMessage};
 use crate::prekeys::{self, INITIAL_PRE_KEY_COUNT, MIN_PRE_KEY_COUNT};
-use crate::proto::Message;
+use crate::proto::{HistorySync, Message};
 use crate::signal::{self, LocalIdentity, PreKeyBundle, SessionRecord, SignalError};
 use crate::socket::{Event, Socket, SocketError, SocketHandle};
 use crate::store::{Store, StoreError};
@@ -29,6 +33,8 @@ const IDENTITY_KIND: &str = "identity-key";
 const PEER_MESSAGE_KIND: &str = "peer-message";
 const SENDER_KEY_KIND: &str = "sender-key";
 const SENDER_KEY_MEMORY_KIND: &str = "sender-key-memory";
+const APP_STATE_KEY_KIND: &str = "app-state-sync-key";
+const HTTP_TIMEOUT: Duration = Duration::from_secs(120);
 const MAX_RETRIES: u32 = 5;
 const MAX_TRACKED_RETRIES: usize = 1000;
 
@@ -56,6 +62,8 @@ pub enum ClientError {
     UnsupportedEncryption(String),
     #[error("message could not be encrypted for any device")]
     NoRecipients,
+    #[error("media: {0}")]
+    Media(#[from] MediaError),
 }
 
 #[derive(Debug)]
@@ -63,7 +71,8 @@ pub enum ClientEvent {
     Qr(String),
     Paired(Me),
     Connected(Me),
-    Message { message: Box<IncomingMessage>, received_at: Instant },
+    Message { message: Box<IncomingMessage>, received_at: Instant, decrypted_at: Instant },
+    HistorySync(Box<HistorySync>),
     Node(Node),
 }
 
@@ -76,6 +85,8 @@ pub struct Client {
     signal_lock: Arc<Mutex<()>>,
     socket: Arc<std::sync::Mutex<Option<SocketHandle>>>,
     retries: Arc<std::sync::Mutex<HashMap<String, u32>>>,
+    http: reqwest::Client,
+    events: mpsc::Sender<ClientEvent>,
 }
 
 impl Client {
@@ -84,6 +95,9 @@ impl Client {
         version: [u32; 3],
     ) -> Result<(Self, mpsc::Receiver<ClientEvent>, JoinHandle<Result<(), ClientError>>), ClientError> {
         let creds_path = session_dir.join("creds.json");
+        let _ = rustls::crypto::ring::default_provider().install_default();
+        let http = reqwest::Client::builder().timeout(HTTP_TIMEOUT).build().map_err(MediaError::from)?;
+        let (events_tx, events_rx) = mpsc::channel(256);
         let client = Self {
             creds: Arc::new(Mutex::new(Creds::load_or_generate(&creds_path).await?)),
             creds_path,
@@ -92,8 +106,9 @@ impl Client {
             signal_lock: Arc::new(Mutex::new(())),
             socket: Arc::new(std::sync::Mutex::new(None)),
             retries: Arc::new(std::sync::Mutex::new(HashMap::new())),
+            http,
+            events: events_tx.clone(),
         };
-        let (events_tx, events_rx) = mpsc::channel(256);
         let runner = client.clone();
         let task = tokio::spawn(async move { runner.run(version, events_tx).await });
         Ok((client, events_rx, task))
@@ -174,6 +189,7 @@ impl Client {
                         creds.me.clone()
                     };
                     tokio::spawn(self.clone().upload_pre_keys_if_required(socket.clone()));
+                    tokio::spawn(self.clone().process_stored_peer_messages());
                     match me {
                         Some(me) => ClientEvent::Connected(me),
                         None => continue,
@@ -182,7 +198,7 @@ impl Client {
                 Event::Node(node) if node.tag == "message" => {
                     let received_at = Instant::now();
                     match self.handle_message(&socket, &node).await {
-                        Ok(Some(message)) => ClientEvent::Message { message: Box::new(message), received_at },
+                        Ok(Some(message)) => ClientEvent::Message { message: Box::new(message), received_at, decrypted_at: Instant::now() },
                         Ok(None) => continue,
                         Err(error) => {
                             warn!(%error, id = node.attr("id"), from = node.attr("from"), "failed to handle message");
@@ -276,10 +292,14 @@ impl Client {
         if let Some(error) = failure {
             warn!(%error, id = %envelope.id, "peer message partially failed to decrypt");
         }
-        if category == Some("peer") {
-            self.store.set(PEER_MESSAGE_KIND, vec![(envelope.id.clone(), Some(decoded.encode_to_vec()))]).await?;
-        }
+        let history_notification = decoded.protocol_message.as_ref().and_then(|protocol| protocol.history_sync_notification.clone());
+        self.process_protocol_message(&decoded).await?;
         socket.send(message::receipt(&envelope, category)).await?;
+        if history_notification.is_some() {
+            socket
+                .send(Node::new("receipt", &[("id", &envelope.id), ("to", &envelope.chat), ("type", "hist_sync")], Content::None))
+                .await?;
+        }
         Ok(Some(IncomingMessage {
             id: envelope.id,
             chat: envelope.chat,
@@ -291,6 +311,69 @@ impl Client {
             offline: node.attr("offline").is_some(),
             message: decoded,
         }))
+    }
+
+    async fn process_protocol_message(&self, decoded: &Message) -> Result<(), ClientError> {
+        let Some(protocol) = &decoded.protocol_message else { return Ok(()) };
+        if let Some(share) = &protocol.app_state_sync_key_share {
+            let entries: Vec<(String, Option<Vec<u8>>)> = share
+                .keys
+                .iter()
+                .filter_map(|key| {
+                    let id = key.key_id.as_ref()?.key_id.as_ref()?;
+                    Some((STANDARD.encode(id), Some(key.key_data.as_ref()?.encode_to_vec())))
+                })
+                .collect();
+            if !entries.is_empty() {
+                info!(keys = entries.len(), "stored app state sync keys");
+                self.store.set(APP_STATE_KEY_KIND, entries).await?;
+            }
+        }
+        if let Some(notification) = protocol.history_sync_notification.clone() {
+            let client = self.clone();
+            tokio::spawn(async move {
+                match history::fetch(&client.http, &notification).await {
+                    Ok(history) => {
+                        info!(
+                            sync_type = history.sync_type,
+                            chunk = history.chunk_order,
+                            conversations = history.conversations.len(),
+                            pushnames = history.pushnames.len(),
+                            "history sync received"
+                        );
+                        let _ = client.events.send(ClientEvent::HistorySync(Box::new(history))).await;
+                    }
+                    Err(error) => warn!(%error, "failed to fetch history sync"),
+                }
+            });
+        }
+        Ok(())
+    }
+
+    async fn process_stored_peer_messages(self) {
+        let stored = match self.store.list(PEER_MESSAGE_KIND).await {
+            Ok(stored) => stored,
+            Err(error) => return warn!(%error, "failed to read stored peer messages"),
+        };
+        for (id, bytes) in stored {
+            let processed = match Message::decode(bytes.as_slice()) {
+                Ok(message) => self.process_protocol_message(&message).await,
+                Err(error) => Err(ClientError::Plaintext(error.into())),
+            };
+            if let Err(error) = processed {
+                warn!(%error, id, "failed to process stored peer message");
+                continue;
+            }
+            if let Err(error) = self.store.set(PEER_MESSAGE_KIND, vec![(id, None)]).await {
+                warn!(%error, "failed to clear stored peer message");
+            }
+        }
+    }
+
+    pub async fn download_media(&self, message: &Message) -> Result<(Vec<u8>, Option<String>), ClientError> {
+        let reference = media::media_ref(message).ok_or(MediaError::NoMedia)?;
+        let bytes = media::download(&self.http, &reference).await?;
+        Ok((bytes, reference.mimetype))
     }
 
     async fn request_retry(&self, socket: &SocketHandle, node: &Node, me: &Me, retry_key: &str) -> Result<(), ClientError> {

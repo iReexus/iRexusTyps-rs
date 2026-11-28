@@ -58,6 +58,16 @@ impl Store {
         .await
     }
 
+    pub async fn list(&self, kind: &str) -> Result<Vec<(String, Vec<u8>)>, StoreError> {
+        let kind = kind.to_owned();
+        self.blocking(move |connection| {
+            let mut statement = connection.prepare_cached("SELECT id, value FROM keys WHERE kind = ?1")?;
+            let rows = statement.query_map(params![kind], |row| Ok((row.get(0)?, row.get(1)?)))?;
+            Ok(rows.collect::<Result<Vec<_>, _>>()?)
+        })
+        .await
+    }
+
     pub async fn set(&self, kind: &str, entries: Vec<(String, Option<Vec<u8>>)>) -> Result<(), StoreError> {
         let kind = kind.to_owned();
         self.blocking(move |connection| {
@@ -104,6 +114,7 @@ mod tests {
         let found = store.get("pre-key", vec!["1".into(), "2".into(), "3".into()]).await.unwrap();
         assert_eq!(found, HashMap::from([("2".to_owned(), vec![3])]));
         assert!(store.get("session", vec!["2".into()]).await.unwrap().is_empty());
+        assert_eq!(store.list("pre-key").await.unwrap(), [("2".to_owned(), vec![3])]);
         drop(store);
         for suffix in ["", "-wal", "-shm"] {
             let _ = std::fs::remove_file(format!("{}{suffix}", path.display()));
