@@ -16,20 +16,24 @@ top of audited primitives (curve25519-dalek, RustCrypto AES-GCM/HKDF/SHA-2, rust
 | Registration ClientPayload and QR generation | done | live server returns `pair-device` refs |
 | Keepalive | done | live server answers `w:p` ping |
 | Pair success, ADV HMAC and account signature checks, device identity signing | done | Baileys `configureSuccessfulPairing` vectors; Rust signatures verified by libsignal |
-| Restart after pairing, login with stored session, passive active | done, awaiting live scan | |
-| Pre-key upload | next | |
-| Signal sessions, message encrypt/decrypt, sender keys | planned | |
+| Restart after pairing, login with stored session, passive active | done | live phone pairing |
+| IQ queries, pre-key generation and upload, notification acks | done | Baileys `getNextPreKeysNode` vectors; live server accepted 812 pre-keys |
+| Reconnect with exponential backoff | done | |
+| Key store (SQLite, `session-rs/keys.db`) | done | |
+| Signal sessions, message encrypt/decrypt, sender keys | next | |
 | Media upload/download, app state sync | planned | |
 
-Pairing and login are implemented but not yet confirmed against a real phone. After linking,
-the engine only logs incoming nodes: pre-keys and Signal decryption are the next milestones,
-so it cannot read or answer messages yet.
+After linking, the engine only logs incoming nodes. Messages are deliberately not acked yet:
+Signal decryption is the next milestone, and acking undecrypted peer messages would drop the
+app state keys the primary phone sends to a new device.
 
 ## Try it
 
 ```sh
 cargo run --example qr
 ```
+
+Set `RUST_LOG=debug` for more detail.
 
 Credentials are generated in `session-rs/creds.json` (git-ignored). This never touches a
 Baileys `session/` directory.
@@ -48,6 +52,7 @@ node oracle/gen-tokens.mjs ../iRexusTyps/lib/WABinary/constants.js src/binary/to
 node oracle/gen-binary-vectors.mjs ../iRexusTyps/lib tests/vectors/binary.json
 node oracle/gen-noise-vectors.mjs ../iRexusTyps/lib tests/vectors/noise.json
 node oracle/gen-pairing-vectors.mjs ../iRexusTyps/lib tests/vectors/pairing.json
+node oracle/gen-prekey-vectors.mjs ../iRexusTyps/lib tests/vectors/prekeys.json
 cargo test
 ```
 

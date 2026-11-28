@@ -1,4 +1,4 @@
-use std::collections::VecDeque;
+use std::collections::{HashMap, VecDeque};
 use std::time::Duration;
 
 use base64::Engine;
@@ -7,7 +7,7 @@ use futures_util::stream::{SplitSink, SplitStream};
 use futures_util::{SinkExt, StreamExt};
 use prost::Message as _;
 use tokio::net::TcpStream;
-use tokio::sync::mpsc;
+use tokio::sync::{mpsc, oneshot};
 use tokio::task::JoinHandle;
 use tokio::time::{Instant, timeout};
 use tokio_tungstenite::tungstenite::client::IntoClientRequest;
@@ -16,6 +16,7 @@ use tokio_tungstenite::tungstenite::{self, Message as WsMessage};
 use tokio_tungstenite::{MaybeTlsStream, WebSocketStream};
 
 use crate::auth::Creds;
+use crate::binary::jid::S_WHATSAPP_NET;
 use crate::binary::{self, Content, Node};
 use crate::crypto::{self, KeyPair};
 use crate::noise::{FrameCodec, Handshake, NOISE_WA_HEADER, NoiseError, Transport};
@@ -32,9 +33,9 @@ const KEEPALIVE_GRACE: Duration = Duration::from_secs(5);
 const FIRST_QR_TTL: Duration = Duration::from_secs(60);
 const NEXT_QR_TTL: Duration = Duration::from_secs(20);
 const QR_PREFIX: &str = "https://wa.me/settings/linked_devices#";
-const SERVER_JID: &str = "s.whatsapp.net";
 const EVENT_BUFFER: usize = 256;
 const OUTGOING_BUFFER: usize = 256;
+const QUERY_TIMEOUT: Duration = Duration::from_secs(60);
 
 type Ws = WebSocketStream<MaybeTlsStream<TcpStream>>;
 
@@ -68,11 +69,22 @@ pub enum SocketError {
     StreamError(String),
     #[error("connection failure, reason {0}")]
     Failure(String),
+    #[error("query timed out")]
+    QueryTimeout,
+    #[error("query failed with code {code}: {text}")]
+    Query { code: String, text: String },
 }
 
 impl SocketError {
     pub fn is_restart_required(&self) -> bool {
         matches!(self, Self::StreamError(code) if code == "515")
+    }
+
+    pub fn is_transient(&self) -> bool {
+        matches!(
+            self,
+            Self::WebSocket(_) | Self::Timeout | Self::Closed | Self::ConnectionLost | Self::StreamEnd | Self::QueryTimeout
+        )
     }
 }
 
@@ -85,8 +97,38 @@ pub enum Event {
     Closed(SocketError),
 }
 
+struct Outgoing {
+    node: Node,
+    reply: Option<oneshot::Sender<Node>>,
+}
+
+#[derive(Clone)]
+pub struct SocketHandle {
+    outgoing: mpsc::Sender<Outgoing>,
+}
+
+impl SocketHandle {
+    pub async fn send(&self, node: Node) -> Result<(), SocketError> {
+        self.outgoing.send(Outgoing { node, reply: None }).await.map_err(|_| SocketError::Closed)
+    }
+
+    pub async fn query(&self, node: Node) -> Result<Node, SocketError> {
+        let (reply, response) = oneshot::channel();
+        self.outgoing.send(Outgoing { node, reply: Some(reply) }).await.map_err(|_| SocketError::Closed)?;
+        let response =
+            timeout(QUERY_TIMEOUT, response).await.map_err(|_| SocketError::QueryTimeout)?.map_err(|_| SocketError::Closed)?;
+        if let Some(error) = response.child("error") {
+            return Err(SocketError::Query {
+                code: error.attr("code").unwrap_or_default().to_owned(),
+                text: error.attr("text").unwrap_or("unknown error").to_owned(),
+            });
+        }
+        Ok(response)
+    }
+}
+
 pub struct Socket {
-    outgoing: mpsc::Sender<Node>,
+    handle: SocketHandle,
     task: JoinHandle<()>,
 }
 
@@ -99,11 +141,11 @@ impl Socket {
         let (outgoing_tx, outgoing_rx) = mpsc::channel(OUTGOING_BUFFER);
         let connection = Connection::new(ws, transport, codec, creds);
         let task = tokio::spawn(connection.run(outgoing_rx, events_tx));
-        Ok((Self { outgoing: outgoing_tx, task }, events_rx))
+        Ok((Self { handle: SocketHandle { outgoing: outgoing_tx }, task }, events_rx))
     }
 
-    pub async fn send(&self, node: Node) -> Result<(), SocketError> {
-        self.outgoing.send(node).await.map_err(|_| SocketError::Closed)
+    pub fn handle(&self) -> SocketHandle {
+        self.handle.clone()
     }
 
     pub fn close(self) {
@@ -179,6 +221,7 @@ struct Connection {
     last_received: Instant,
     qr: Option<QrRotation>,
     creds: Creds,
+    pending: HashMap<String, oneshot::Sender<Node>>,
 }
 
 impl Connection {
@@ -207,16 +250,17 @@ impl Connection {
             last_received: Instant::now(),
             qr: None,
             creds: creds.clone(),
+            pending: HashMap::new(),
         }
     }
 
-    async fn run(mut self, mut outgoing: mpsc::Receiver<Node>, events: mpsc::Sender<Event>) {
+    async fn run(mut self, mut outgoing: mpsc::Receiver<Outgoing>, events: mpsc::Sender<Event>) {
         let reason = self.drive(&mut outgoing, &events).await;
         let _ = self.sink.close().await;
         let _ = events.send(Event::Closed(reason)).await;
     }
 
-    async fn drive(&mut self, outgoing: &mut mpsc::Receiver<Node>, events: &mpsc::Sender<Event>) -> SocketError {
+    async fn drive(&mut self, outgoing: &mut mpsc::Receiver<Outgoing>, events: &mpsc::Sender<Event>) -> SocketError {
         let mut keepalive = tokio::time::interval_at(Instant::now() + KEEPALIVE_INTERVAL, KEEPALIVE_INTERVAL);
         loop {
             let qr_deadline = self.qr.as_ref().map(|rotation| rotation.deadline);
@@ -228,7 +272,7 @@ impl Connection {
                     Some(Err(error)) => Err(error.into()),
                 },
                 node = outgoing.recv() => match node {
-                    Some(node) => self.send_node(&node).await,
+                    Some(outgoing) => self.send_outgoing(outgoing).await,
                     None => Err(SocketError::Closed),
                 },
                 _ = keepalive.tick() => self.keepalive().await,
@@ -244,6 +288,21 @@ impl Connection {
         let tag = format!("{}{}", self.tag_prefix, self.epoch);
         self.epoch += 1;
         tag
+    }
+
+    async fn send_outgoing(&mut self, Outgoing { mut node, reply }: Outgoing) -> Result<(), SocketError> {
+        if let Some(reply) = reply {
+            let id = match node.attr("id") {
+                Some(id) => id.to_owned(),
+                None => {
+                    let id = self.next_tag();
+                    node.attrs.push(("id".into(), id.clone()));
+                    id
+                }
+            };
+            self.pending.insert(id, reply);
+        }
+        self.send_node(&node).await
     }
 
     async fn send_node(&mut self, node: &Node) -> Result<(), SocketError> {
@@ -264,6 +323,10 @@ impl Connection {
     }
 
     async fn handle(&mut self, node: Node, events: &mpsc::Sender<Event>) -> Result<(), SocketError> {
+        if let Some(reply) = node.attr("id").and_then(|id| self.pending.remove(id)) {
+            let _ = reply.send(node);
+            return Ok(());
+        }
         match node.tag.as_str() {
             "xmlstreamend" => return Err(SocketError::StreamEnd),
             "stream:error" => {
@@ -288,7 +351,7 @@ impl Connection {
                     .map(|bytes| String::from_utf8_lossy(bytes).into_owned())
                     .collect();
                 let id = node.attr("id").unwrap_or_default().to_owned();
-                self.send_node(&Node::new("iq", &[("to", SERVER_JID), ("type", "result"), ("id", &id)], Content::None))
+                self.send_node(&Node::new("iq", &[("to", S_WHATSAPP_NET), ("type", "result"), ("id", &id)], Content::None))
                     .await?;
                 self.qr = Some(QrRotation { refs, deadline: Instant::now(), shown: 0 });
                 return self.rotate_qr(events).await;
@@ -320,7 +383,7 @@ impl Connection {
         let id = self.next_tag();
         let active = Node::new(
             "iq",
-            &[("id", &id), ("to", SERVER_JID), ("xmlns", "passive"), ("type", "set")],
+            &[("id", &id), ("to", S_WHATSAPP_NET), ("xmlns", "passive"), ("type", "set")],
             Content::Nodes(vec![Node::new("active", &[], Content::None)]),
         );
         self.send_node(&active).await
@@ -330,10 +393,11 @@ impl Connection {
         if self.last_received.elapsed() > KEEPALIVE_INTERVAL + KEEPALIVE_GRACE {
             return Err(SocketError::ConnectionLost);
         }
+        self.pending.retain(|_, reply| !reply.is_closed());
         let id = self.next_tag();
         let ping = Node::new(
             "iq",
-            &[("id", &id), ("to", SERVER_JID), ("type", "get"), ("xmlns", "w:p")],
+            &[("id", &id), ("to", S_WHATSAPP_NET), ("type", "get"), ("xmlns", "w:p")],
             Content::Nodes(vec![Node::new("ping", &[], Content::None)]),
         );
         self.send_node(&ping).await

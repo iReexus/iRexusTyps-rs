@@ -1,0 +1,99 @@
+{
+  "registrationId": 12345,
+  "signedIdentityKey": {
+    "private": "f045ff637e3280ece32bdfc8dd193ca42fb8aa973b9e2fc46ec0795f3289766e",
+    "public": "9cdfa341b62955f298e7f736876a959baafc8e456874a437c9ea534e7dad6111"
+  },
+  "signedPreKey": {
+    "keyId": 7,
+    "keyPair": {
+      "private": "106916ed8776ce6ef69a113be0d9071ee31fc3deb41c26eafcb156884d348465",
+      "public": "2f2b6c2fe7f86f488704bf727e008487dfb4891d154e4bd9dfa74f234f7b690d"
+    },
+    "signature": "6ac9bffdb8bd566e9c93607eae3bfd436da00d9f23ba3e06efa3e4b22b56a5cc6452d9b1f18121d7aa93aeee77308b26d5fa447e3120acc0f7b8981b4f701a80"
+  },
+  "storedPreKeys": {
+    "1": {
+      "private": "5004c1d46078f02fd7ee3c7877fb660d9bc84770fa2c749a8273310330f23d46",
+      "public": "867b389a2d71e4311ad0fca6a9da0ecce421437eb4f12c3ba669a66c957ae662"
+    },
+    "2": {
+      "private": "08917eba90eb511f62045c67bba0a4194cf662cf5a5f7729008a8a580b2a3e6d",
+      "public": "2b010fafcc91cf42a349d1f98a41a09d817b11824aaf107d3f2d7691d3fe017c"
+    },
+    "3": {
+      "private": "a013863eb6346fe19b51fa01a70c2f10bbd3ef8a4e4c678793ecd200b0b48474",
+      "public": "d0c6d2520eb425b2a236ba7525a34797ee8f547cddb2ca0a407f5fb423c72f2b"
+    },
+    "4": {
+      "private": "d87fbcce2d7b3b1bb922ac8656e84fe5a7ec36af0751970202afea6d6ac1c167",
+      "public": "a19b9e6d01f3f6cd79ab1816db12bb41efe065959b91229b0d684b13b2a4de0a"
+    },
+    "5": {
+      "private": "305d1d7bab1274355f8c8248e7535e7af1955435576152822f111e67a42a6a66",
+      "public": "60ea545b2c517ec726748b7d5c775a45d289d09b580240c97fe6b28026403a41"
+    }
+  },
+  "fixedUpdate": {
+    "nextPreKeyId": 6,
+    "firstUnuploadedPreKeyId": 6
+  },
+  "fixedNode": "00f8081916cb045a11fa0003f805f802adfc0400003039f80204fc0105f8029cfc209cdfa341b62955f298e7f736876a959baafc8e456874a437c9ea534e7dad6111f80271f805f8029ef802f80208fc03000001f8026cfc20867b389a2d71e4311ad0fca6a9da0ecce421437eb4f12c3ba669a66c957ae662f8029ef802f80208fc03000002f8026cfc202b010fafcc91cf42a349d1f98a41a09d817b11824aaf107d3f2d7691d3fe017cf8029ef802f80208fc03000003f8026cfc20d0c6d2520eb425b2a236ba7525a34797ee8f547cddb2ca0a407f5fb423c72f2bf8029ef802f80208fc03000004f8026cfc20a19b9e6d01f3f6cd79ab1816db12bb41efe065959b91229b0d684b13b2a4de0af8029ef802f80208fc03000005f8026cfc2060ea545b2c517ec726748b7d5c775a45d289d09b580240c97fe6b28026403a41f802ec2df803f80208fc03000007f8026cfc202f2b6c2fe7f86f488704bf727e008487dfb4891d154e4bd9dfa74f234f7b690df802d4fc406ac9bffdb8bd566e9c93607eae3bfd436da00d9f23ba3e06efa3e4b22b56a5cc6452d9b1f18121d7aa93aeee77308b26d5fa447e3120acc0f7b8981b4f701a80",
+  "counterCases": [
+    {
+      "nextPreKeyId": 1,
+      "firstUnuploadedPreKeyId": 1,
+      "count": 812,
+      "update": {
+        "nextPreKeyId": 813,
+        "firstUnuploadedPreKeyId": 813
+      },
+      "generated": 812,
+      "listed": 812
+    },
+    {
+      "nextPreKeyId": 813,
+      "firstUnuploadedPreKeyId": 813,
+      "count": 5,
+      "update": {
+        "nextPreKeyId": 818,
+        "firstUnuploadedPreKeyId": 818
+      },
+      "generated": 5,
+      "listed": 5
+    },
+    {
+      "nextPreKeyId": 10,
+      "firstUnuploadedPreKeyId": 4,
+      "count": 5,
+      "update": {
+        "nextPreKeyId": 10,
+        "firstUnuploadedPreKeyId": 9
+      },
+      "generated": 0,
+      "listed": 0
+    },
+    {
+      "nextPreKeyId": 20,
+      "firstUnuploadedPreKeyId": 4,
+      "count": 5,
+      "update": {
+        "nextPreKeyId": 20,
+        "firstUnuploadedPreKeyId": 9
+      },
+      "generated": 0,
+      "listed": 0
+    },
+    {
+      "nextPreKeyId": 813,
+      "firstUnuploadedPreKeyId": 1,
+      "count": 812,
+      "update": {
+        "nextPreKeyId": 813,
+        "firstUnuploadedPreKeyId": 813
+      },
+      "generated": 0,
+      "listed": 0
+    }
+  ]
+}

@@ -1,3 +1,5 @@
+pub const S_WHATSAPP_NET: &str = "@s.whatsapp.net";
+
 pub const DOMAIN_WHATSAPP: u8 = 0;
 pub const DOMAIN_LID: u8 = 1;
 pub const DOMAIN_HOSTED: u8 = 128;

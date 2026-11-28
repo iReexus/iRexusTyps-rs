@@ -1,6 +1,7 @@
 use prost::Message;
 
 use crate::auth::{Creds, Me};
+use crate::binary::jid::S_WHATSAPP_NET;
 use crate::binary::{Content, Node};
 use crate::crypto;
 use crate::proto::{AdvDeviceIdentity, AdvEncryptionType, AdvSignedDeviceIdentity, AdvSignedDeviceIdentityHmac};
@@ -8,7 +9,6 @@ use crate::proto::{AdvDeviceIdentity, AdvEncryptionType, AdvSignedDeviceIdentity
 const ACCOUNT_SIG_PREFIX: [u8; 2] = [6, 0];
 const DEVICE_SIG_PREFIX: [u8; 2] = [6, 1];
 const HOSTED_ACCOUNT_SIG_PREFIX: [u8; 2] = [6, 5];
-const SERVER_JID: &str = "s.whatsapp.net";
 
 #[derive(Debug, thiserror::Error)]
 pub enum PairingError {
@@ -75,7 +75,7 @@ pub fn configure_successful_pairing(stanza: &Node, creds: &Creds) -> Result<Pair
     let id = stanza.attr("id").unwrap_or_default();
     let reply = Node::new(
         "iq",
-        &[("to", SERVER_JID), ("type", "result"), ("id", id)],
+        &[("to", S_WHATSAPP_NET), ("type", "result"), ("id", id)],
         Content::Nodes(vec![Node::new(
             "pair-device-sign",
             &[],

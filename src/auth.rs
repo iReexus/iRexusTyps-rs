@@ -33,6 +33,14 @@ pub struct Creds {
     pub account: Option<Vec<u8>>,
     #[serde(default)]
     pub platform: Option<String>,
+    #[serde(default = "first_pre_key_id")]
+    pub next_pre_key_id: u32,
+    #[serde(default = "first_pre_key_id")]
+    pub first_unuploaded_pre_key_id: u32,
+}
+
+fn first_pre_key_id() -> u32 {
+    1
 }
 
 impl Creds {
@@ -50,6 +58,8 @@ impl Creds {
             me: None,
             account: None,
             platform: None,
+            next_pre_key_id: 1,
+            first_unuploaded_pre_key_id: 1,
         }
     }
 

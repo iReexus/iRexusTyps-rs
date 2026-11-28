@@ -1,10 +1,13 @@
 pub mod auth;
 pub mod binary;
+pub mod client;
 pub mod crypto;
 pub mod noise;
 pub mod pairing;
 pub mod payload;
+pub mod prekeys;
 pub mod socket;
+pub mod store;
 mod serde_b64;
 
 #[allow(clippy::all, clippy::pedantic)]
