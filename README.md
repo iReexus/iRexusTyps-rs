@@ -168,4 +168,4 @@ stalkerware.
 ## License
 
 [MIT](LICENSE). `proto/WAProto.proto` is derived from Baileys and keeps its original MIT license,
-reproduced in [LICENSE](LICENSE).
+reproduced in [THIRD_PARTY_NOTICES](THIRD_PARTY_NOTICES).
