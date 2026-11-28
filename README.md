@@ -22,8 +22,8 @@ top of audited primitives (curve25519-dalek, RustCrypto AES-GCM/HKDF/SHA-2, rust
 | Key store (SQLite, `session-rs/keys.db`) | done | |
 | Signal 1:1 sessions (X3DH, Double Ratchet), pkmsg/msg encrypt and decrypt | done | libsignal pkmsg vectors; bidirectional ratchet ping-pong against libsignal; live phone |
 | Incoming messages: decrypt, receipts, acks, peer message storage | done | live |
-| Sending 1:1 text: usync devices, pre-key bundles, device fan-out, own-device DSM | done, awaiting live reply test | |
-| Sender keys: group decrypt, distribution processing, group send with key fan-out | done, group reply awaiting live test | Baileys `GroupCipher` vectors both directions |
+| Sending 1:1 text: usync devices, pre-key bundles, device fan-out, own-device DSM | done, live reply delivered and read | |
+| Sender keys: group decrypt, distribution processing, group send with key fan-out | done, live group reply delivered and read | Baileys `GroupCipher` vectors both directions |
 | Retry receipts (with key bundle from the second retry), nack after retry | done | live: sender re-sent undecryptable group messages |
 | App state sync, history sync processing | next | |
 | Media upload/download, app state sync | planned | |

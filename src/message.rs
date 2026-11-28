@@ -34,6 +34,7 @@ impl IncomingMessage {
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct Envelope {
     pub id: String,
+    pub from: String,
     pub chat: String,
     pub author: String,
     pub from_me: bool,
@@ -51,7 +52,9 @@ pub fn envelope(node: &Node, me: &Me) -> Option<Envelope> {
         Some(recipient) if !is_group && from_me => recipient,
         _ => from,
     };
-    Some(Envelope { id, chat: chat.to_owned(), author: author.to_owned(), from_me, is_group })
+    let chat_parts = jid::parse(chat)?;
+    let chat = jid::format(chat_parts.user, chat_parts.server, None);
+    Some(Envelope { id, from: from.to_owned(), chat, author: author.to_owned(), from_me, is_group })
 }
 
 pub fn is_me(candidate: &str, me: &Me) -> bool {
@@ -154,7 +157,7 @@ pub fn device_sent(destination: &str, message: &Message) -> Message {
 pub fn receipt(envelope: &Envelope, category: Option<&str>) -> Node {
     let id = envelope.id.as_str();
     if category == Some("peer") {
-        return Node::new("receipt", &[("id", id), ("to", &envelope.chat), ("type", "peer_msg")], Content::None);
+        return Node::new("receipt", &[("id", id), ("to", &envelope.from), ("type", "peer_msg")], Content::None);
     }
     if envelope.from_me {
         if envelope.is_group {
@@ -177,7 +180,7 @@ pub fn receipt(envelope: &Envelope, category: Option<&str>) -> Node {
             Content::None,
         );
     }
-    Node::new("receipt", &[("id", id), ("to", &envelope.chat), ("type", "inactive")], Content::None)
+    Node::new("receipt", &[("id", id), ("to", &envelope.from), ("type", "inactive")], Content::None)
 }
 
 #[cfg(test)]
@@ -190,9 +193,10 @@ mod tests {
 
     #[test]
     fn envelope_resolves_chat_author_and_sender() {
-        let dm = Node::new("message", &[("id", "A"), ("from", "111@lid"), ("t", "1")], Content::None);
+        let dm = Node::new("message", &[("id", "A"), ("from", "111:8@lid"), ("t", "1")], Content::None);
         let parsed = envelope(&dm, &me()).unwrap();
-        assert_eq!((parsed.chat.as_str(), parsed.author.as_str(), parsed.from_me), ("111@lid", "111@lid", false));
+        assert_eq!((parsed.chat.as_str(), parsed.author.as_str(), parsed.from_me), ("111@lid", "111:8@lid", false));
+        assert_eq!(receipt(&parsed, None).attr("to"), Some("111:8@lid"));
 
         let own = Node::new("message", &[("id", "B"), ("from", "100000000000001@lid"), ("recipient", "111@lid")], Content::None);
         let parsed = envelope(&own, &me()).unwrap();
