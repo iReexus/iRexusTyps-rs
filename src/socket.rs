@@ -20,7 +20,6 @@ use crate::binary::jid::S_WHATSAPP_NET;
 use crate::binary::{self, Content, Node};
 use crate::crypto::{self, KeyPair};
 use crate::noise::{FrameCodec, Handshake, NOISE_WA_HEADER, NoiseError, Transport};
-use crate::pairing::{self, Paired, PairingError};
 use crate::payload;
 use crate::proto::HandshakeMessage;
 use crate::proto::handshake_message::{ClientFinish, ClientHello};
@@ -63,8 +62,6 @@ pub enum SocketError {
     QrRefsExhausted,
     #[error("server terminated the stream")]
     StreamEnd,
-    #[error("pairing: {0}")]
-    Pairing(#[from] PairingError),
     #[error("stream error {0}")]
     StreamError(String),
     #[error("connection failure, reason {0}")]
@@ -91,7 +88,6 @@ impl SocketError {
 #[derive(Debug)]
 pub enum Event {
     Qr(String),
-    Paired(Paired),
     Connected { lid: Option<String> },
     Node(Node),
     Closed(SocketError),
@@ -220,7 +216,6 @@ struct Connection {
     epoch: u64,
     last_received: Instant,
     qr: Option<QrRotation>,
-    creds: Creds,
     pending: HashMap<String, oneshot::Sender<Node>>,
 }
 
@@ -249,7 +244,6 @@ impl Connection {
             epoch: 1,
             last_received: Instant::now(),
             qr: None,
-            creds: creds.clone(),
             pending: HashMap::new(),
         }
     }
@@ -358,9 +352,6 @@ impl Connection {
             }
             if node.child("pair-success").is_some() {
                 self.qr = None;
-                let paired = pairing::configure_successful_pairing(&node, &self.creds)?;
-                self.send_node(&paired.reply).await?;
-                return emit(events, Event::Paired(paired)).await;
             }
         }
         emit(events, Event::Node(node)).await

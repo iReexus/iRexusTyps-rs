@@ -127,7 +127,9 @@ anyone with these files can act as your linked device.
 | LID to phone number mapping (messages, group metadata, usync) | done | unit tests |
 | Incoming calls (ack, event, reject), profile pictures, block and unblock | done, live check pending | unit tests |
 
-Not implemented yet: pairing code login, privacy tokens, newsletters, polls, sender key rotation
+| Pairing code login (phone number, 8 character code) | done, live check pending | Baileys crockford, PBKDF2 and AES-CTR values; simulated primary handshake |
+
+Not implemented yet: privacy tokens, newsletters, polls, sender key rotation
 when a member leaves.
 
 ## How parity is verified

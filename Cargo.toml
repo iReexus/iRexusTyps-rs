@@ -15,12 +15,14 @@ aes = "0.8"
 aes-gcm = "0.10"
 base64 = "0.22"
 cbc = { version = "0.1", features = ["alloc"] }
+ctr = "0.9"
 curve25519-dalek = { version = "4", features = ["digest"] }
 flate2 = "1"
 futures-util = { version = "0.3", default-features = false, features = ["sink", "std"] }
 hkdf = "0.12"
 hmac = "0.12"
 md-5 = "0.10"
+pbkdf2 = { version = "0.12", default-features = false, features = ["hmac"] }
 prost = "0.14"
 rand = "0.8"
 reqwest = { version = "0.13", default-features = false, features = ["rustls-no-provider", "http2"] }

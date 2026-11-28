@@ -17,6 +17,9 @@ use crate::binary::{Content, Node};
 use crate::crypto::{self, KeyPair};
 use crate::group::{self, SenderKeyRecord};
 use crate::groups;
+use crate::pairing;
+use crate::pairing_code;
+use crate::payload;
 use crate::history;
 use crate::media::{self, MediaConn, MediaError};
 use crate::message::{self, IncomingMessage, MediaExtras, OutgoingMedia};
@@ -39,6 +42,7 @@ const SENDER_KEY_MEMORY_KIND: &str = "sender-key-memory";
 const APP_STATE_KEY_KIND: &str = "app-state-sync-key";
 const APP_STATE_VERSION_KIND: &str = "app-state-sync-version";
 const LID_TO_PN_KIND: &str = "lid-to-pn";
+const COMPANION_DISPLAY: &str = "Chrome (Mac OS)";
 const PN_TO_LID_KIND: &str = "pn-to-lid";
 const MAX_APP_STATE_ROUNDS: u32 = 16;
 const HTTP_TIMEOUT: Duration = Duration::from_secs(120);
@@ -73,6 +77,14 @@ pub enum ClientError {
     Media(#[from] MediaError),
     #[error("app state: {0}")]
     AppState(#[from] appstate::AppStateError),
+    #[error("pairing: {0}")]
+    Pairing(#[from] pairing::PairingError),
+    #[error("pairing code: {0}")]
+    PairingCode(#[from] pairing_code::PairingCodeError),
+    #[error("this session is already linked to an account")]
+    AlreadyRegistered,
+    #[error("pairing code notification is incomplete")]
+    InvalidPairingNotification,
 }
 
 #[derive(Debug)]
@@ -120,6 +132,7 @@ pub struct Client {
     events: mpsc::Sender<ClientEvent>,
     media_conn: Arc<Mutex<Option<(MediaConn, Instant)>>>,
     app_state_lock: Arc<Mutex<()>>,
+    pairing_code: Arc<Mutex<Option<pairing_code::PairingCodeState>>>,
 }
 
 impl Client {
@@ -143,6 +156,7 @@ impl Client {
             events: events_tx.clone(),
             media_conn: Arc::new(Mutex::new(None)),
             app_state_lock: Arc::new(Mutex::new(())),
+            pairing_code: Arc::new(Mutex::new(None)),
         };
         let runner = client.clone();
         let task = tokio::spawn(async move { runner.run(version, events_tx).await });
@@ -203,7 +217,13 @@ impl Client {
         while let Some(event) = socket_events.recv().await {
             let forwarded = match event {
                 Event::Qr(qr) => ClientEvent::Qr(qr),
-                Event::Paired(paired) => {
+                Event::Node(node) if node.tag == "iq" && node.child("pair-success").is_some() => {
+                    let paired = {
+                        let creds = self.creds.lock().await;
+                        pairing::configure_successful_pairing(&node, &creds)?
+                    };
+                    socket.send(paired.reply.clone()).await?;
+                    *self.pairing_code.lock().await = None;
                     let mut creds = self.creds.lock().await;
                     creds.me = Some(paired.me.clone());
                     creds.account = Some(paired.account);
@@ -277,6 +297,11 @@ impl Client {
     }
 
     async fn handle_notification(&self, socket: &SocketHandle, node: &Node) {
+        if node.attr("type") == Some("link_code_companion_reg")
+            && let Err(error) = self.finish_pairing_code(socket, node).await
+        {
+            warn!(%error, "failed to finish pairing code login");
+        }
         if node.attr("type") == Some("server_sync") {
             let collections: Vec<String> = node
                 .children()
@@ -647,6 +672,70 @@ impl Client {
             }
         }
         self.store_lid_mappings(&pairs).await;
+    }
+
+    pub async fn request_pairing_code(&self, phone_number: &str) -> Result<String, ClientError> {
+        if self.creds.lock().await.me.is_some() {
+            return Err(ClientError::AlreadyRegistered);
+        }
+        let state = pairing_code::new_state(phone_number)?;
+        let wrapped = pairing_code::wrap_ephemeral(&state);
+        let noise_public = self.creds.lock().await.noise_key.public.to_vec();
+        let node = Node::new(
+            "iq",
+            &[("to", S_WHATSAPP_NET), ("type", "set"), ("xmlns", "md")],
+            Content::Nodes(vec![Node::new(
+                "link_code_companion_reg",
+                &[("jid", &state.phone_jid), ("stage", "companion_hello"), ("should_show_push_notification", "true")],
+                Content::Nodes(vec![
+                    Node::new("link_code_pairing_wrapped_companion_ephemeral_pub", &[], Content::Bytes(wrapped)),
+                    Node::new("companion_server_auth_key_pub", &[], Content::Bytes(noise_public)),
+                    Node::new("companion_platform_id", &[], Content::Bytes(payload::COMPANION_PLATFORM_ID.as_bytes().to_vec())),
+                    Node::new("companion_platform_display", &[], Content::Bytes(COMPANION_DISPLAY.as_bytes().to_vec())),
+                    Node::new("link_code_pairing_nonce", &[], Content::Bytes(b"0".to_vec())),
+                ]),
+            )]),
+        );
+        self.socket()?.query(node).await?;
+        let code = state.code.clone();
+        *self.pairing_code.lock().await = Some(state);
+        Ok(code)
+    }
+
+    async fn finish_pairing_code(&self, socket: &SocketHandle, node: &Node) -> Result<(), ClientError> {
+        let Some(state) = self.pairing_code.lock().await.clone() else {
+            return Ok(());
+        };
+        let registration = node.child("link_code_companion_reg").ok_or(ClientError::InvalidPairingNotification)?;
+        let bytes_of = |tag: &str| registration.child(tag).and_then(Node::content_bytes).ok_or(ClientError::InvalidPairingNotification);
+        let reference = bytes_of("link_code_pairing_ref")?.to_vec();
+        let primary_identity: [u8; 32] =
+            signal::raw_key(bytes_of("primary_identity_pub")?).map_err(|_| ClientError::InvalidPairingNotification)?;
+        let wrapped_primary = bytes_of("link_code_pairing_wrapped_primary_ephemeral_pub")?;
+        let identity_public = {
+            let mut creds = self.creds.lock().await;
+            let finish = pairing_code::companion_finish(&state, &creds.signed_identity_key, &primary_identity, wrapped_primary)?;
+            creds.adv_secret_key = finish.adv_secret;
+            creds.save(&self.creds_path).await?;
+            (finish.wrapped_key_bundle, creds.signed_identity_key.public.to_vec())
+        };
+        socket
+            .query(Node::new(
+                "iq",
+                &[("to", S_WHATSAPP_NET), ("type", "set"), ("xmlns", "md")],
+                Content::Nodes(vec![Node::new(
+                    "link_code_companion_reg",
+                    &[("jid", &state.phone_jid), ("stage", "companion_finish")],
+                    Content::Nodes(vec![
+                        Node::new("link_code_pairing_wrapped_key_bundle", &[], Content::Bytes(identity_public.0)),
+                        Node::new("companion_identity_public", &[], Content::Bytes(identity_public.1)),
+                        Node::new("link_code_pairing_ref", &[], Content::Bytes(reference)),
+                    ]),
+                )]),
+            ))
+            .await?;
+        info!("pairing code accepted by the phone, waiting for pair-success");
+        Ok(())
     }
 
     pub async fn send_presence(&self, available: bool) -> Result<(), ClientError> {

@@ -10,6 +10,7 @@ pub mod media;
 pub mod message;
 pub mod noise;
 pub mod pairing;
+pub mod pairing_code;
 pub mod signal;
 pub mod payload;
 pub mod prekeys;
