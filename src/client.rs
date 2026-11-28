@@ -17,8 +17,8 @@ use crate::binary::{Content, Node};
 use crate::crypto::{self, KeyPair};
 use crate::group::{self, SenderKeyRecord};
 use crate::history;
-use crate::media::{self, MediaError};
-use crate::message::{self, IncomingMessage};
+use crate::media::{self, MediaConn, MediaError};
+use crate::message::{self, IncomingMessage, OutgoingMedia};
 use crate::prekeys::{self, INITIAL_PRE_KEY_COUNT, MIN_PRE_KEY_COUNT};
 use crate::proto::{HistorySync, Message};
 use crate::signal::{self, LocalIdentity, PreKeyBundle, SessionRecord, SignalError};
@@ -87,6 +87,7 @@ pub struct Client {
     retries: Arc<std::sync::Mutex<HashMap<String, u32>>>,
     http: reqwest::Client,
     events: mpsc::Sender<ClientEvent>,
+    media_conn: Arc<Mutex<Option<(MediaConn, Instant)>>>,
 }
 
 impl Client {
@@ -108,6 +109,7 @@ impl Client {
             retries: Arc::new(std::sync::Mutex::new(HashMap::new())),
             http,
             events: events_tx.clone(),
+            media_conn: Arc::new(Mutex::new(None)),
         };
         let runner = client.clone();
         let task = tokio::spawn(async move { runner.run(version, events_tx).await });
@@ -536,6 +538,43 @@ impl Client {
         Ok(started.elapsed())
     }
 
+    async fn media_conn(&self, refresh: bool) -> Result<MediaConn, ClientError> {
+        let mut cached = self.media_conn.lock().await;
+        if !refresh && let Some((conn, fetched)) = cached.as_ref().filter(|(conn, fetched)| fetched.elapsed() < conn.ttl) {
+            debug!(age = ?fetched.elapsed(), "using cached media conn");
+            return Ok(conn.clone());
+        }
+        let response = self
+            .socket()?
+            .query(Node::new(
+                "iq",
+                &[("type", "set"), ("xmlns", "w:m"), ("to", S_WHATSAPP_NET)],
+                Content::Nodes(vec![Node::new("media_conn", &[], Content::None)]),
+            ))
+            .await?;
+        let conn = media::parse_media_conn(&response).ok_or_else(|| MediaError::UploadFailed("invalid media_conn response".into()))?;
+        *cached = Some((conn.clone(), Instant::now()));
+        Ok(conn)
+    }
+
+    pub async fn send_media(&self, chat: &str, media: OutgoingMedia, quoted: Option<&IncomingMessage>) -> Result<String, ClientError> {
+        let me = self.me().await?;
+        let media_type = media.media_type();
+        let encrypted = media::encrypt(media.data(), media_type)?;
+        let uploaded = match media::upload(&self.http, &self.media_conn(false).await?, media_type, &encrypted).await {
+            Ok(uploaded) => uploaded,
+            Err(error) => {
+                warn!(%error, "media upload failed, refreshing media conn");
+                media::upload(&self.http, &self.media_conn(true).await?, media_type, &encrypted).await?
+            }
+        };
+        let context = quoted.map(|quoted| message::quote_context(quoted, &me));
+        let message = message::media_message(&media, &uploaded, &encrypted, context);
+        let id = message::generate_message_id(&me.id);
+        self.relay(chat, &message, &id, &me).await?;
+        Ok(id)
+    }
+
     pub async fn send_text(&self, chat: &str, text: &str, quoted: Option<&IncomingMessage>) -> Result<String, ClientError> {
         let me = self.me().await?;
         let message = message::text_message(text, quoted, &me);
@@ -567,13 +606,15 @@ impl Client {
                 (device, if own { &own_message } else { message })
             })
             .collect();
-        let (participants, include_identity) = self.encrypt_participants(&socket, &recipients).await?;
+        let mediatype = message::media_type_of(message);
+        let (participants, include_identity) = self.encrypt_participants(&socket, &recipients, mediatype).await?;
         if participants.is_empty() {
             return Err(ClientError::NoRecipients);
         }
         let mut content = vec![Node::new("participants", &[], Content::Nodes(participants))];
         self.push_device_identity(&mut content, include_identity).await;
-        socket.send(Node::new("message", &[("id", id), ("to", chat), ("type", "text")], Content::Nodes(content))).await?;
+        let stanza_type = if mediatype.is_some() { "media" } else { "text" };
+        socket.send(Node::new("message", &[("id", id), ("to", chat), ("type", stanza_type)], Content::Nodes(content))).await?;
         debug!(id, chat, devices = recipients.len(), "message relayed");
         Ok(())
     }
@@ -627,15 +668,21 @@ impl Client {
             ..Default::default()
         };
         let recipients: Vec<(String, &Message)> = needs_key.iter().map(|device| (device.clone(), &distribution_message)).collect();
-        let (participants, include_identity) = self.encrypt_participants(socket, &recipients).await?;
+        let mediatype = message::media_type_of(message);
+        let (participants, include_identity) = self.encrypt_participants(socket, &recipients, mediatype).await?;
         memory.extend(participants.iter().filter_map(|participant| participant.attr("jid").map(str::to_owned)));
 
-        let mut content = vec![Node::new("enc", &[("v", "2"), ("type", "skmsg")], Content::Bytes(ciphertext))];
+        let mut enc_attrs = vec![("v", "2"), ("type", "skmsg")];
+        if let Some(mediatype) = mediatype {
+            enc_attrs.push(("mediatype", mediatype));
+        }
+        let mut content = vec![Node::new("enc", &enc_attrs, Content::Bytes(ciphertext))];
         if !participants.is_empty() {
             content.push(Node::new("participants", &[], Content::Nodes(participants)));
         }
         self.push_device_identity(&mut content, include_identity).await;
-        let mut attrs = vec![("id", id), ("to", group), ("type", "text"), ("addressing_mode", addressing_mode)];
+        let stanza_type = if mediatype.is_some() { "media" } else { "text" };
+        let mut attrs = vec![("id", id), ("to", group), ("type", stanza_type), ("addressing_mode", addressing_mode)];
         if let Some(expiration) = expiration.as_deref() {
             attrs.push(("expiration", expiration));
         }
@@ -649,6 +696,7 @@ impl Client {
         &self,
         socket: &SocketHandle,
         recipients: &[(String, &Message)],
+        mediatype: Option<&str>,
     ) -> Result<(Vec<Node>, bool), ClientError> {
         if recipients.is_empty() {
             return Ok((Vec::new(), false));
@@ -663,14 +711,14 @@ impl Client {
             match self.encrypt_for(device, &message::pad(&message.encode_to_vec()), &local).await {
                 Ok(ciphertext) => {
                     include_identity |= matches!(ciphertext, signal::Ciphertext::PreKey(_));
+                    let mut enc_attrs = vec![("v", "2"), ("type", ciphertext.kind())];
+                    if let Some(mediatype) = mediatype {
+                        enc_attrs.push(("mediatype", mediatype));
+                    }
                     participants.push(Node::new(
                         "to",
                         &[("jid", device)],
-                        Content::Nodes(vec![Node::new(
-                            "enc",
-                            &[("v", "2"), ("type", ciphertext.kind())],
-                            Content::Bytes(ciphertext.bytes().to_vec()),
-                        )]),
+                        Content::Nodes(vec![Node::new("enc", &enc_attrs, Content::Bytes(ciphertext.bytes().to_vec()))]),
                     ));
                 }
                 Err(error) => warn!(%error, device, "failed to encrypt for device"),

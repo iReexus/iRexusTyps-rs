@@ -27,7 +27,8 @@ top of audited primitives (curve25519-dalek, RustCrypto AES-GCM/HKDF/SHA-2, rust
 | Retry receipts (with key bundle from the second retry), nack after retry | done | live: sender re-sent undecryptable group messages |
 | Media download and decrypt (MAC and SHA-256 verified), media encrypt | done | Baileys `encryptedStream` vectors for 7 media types |
 | History sync download and inflate, app state sync key storage, hist_sync receipt | done, awaiting live check | |
-| App state patch decoding (LTHash, mutations), media upload | next | |
+| Media upload (media_conn, host fallback, conn refresh), image/video/audio/document/sticker messages | done, awaiting live check | |
+| App state patch decoding (LTHash, mutations) | next | |
 | Media upload/download, app state sync | planned | |
 
 The example bot answers only `.resp` (respond time, WA server ping, CPU and RAM). Every other

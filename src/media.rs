@@ -1,3 +1,9 @@
+use std::time::Duration;
+
+use base64::Engine;
+use base64::engine::general_purpose::URL_SAFE_NO_PAD;
+
+use crate::binary::Node;
 use crate::crypto;
 use crate::proto::Message;
 
@@ -28,6 +34,8 @@ pub enum MediaError {
     Http(#[from] reqwest::Error),
     #[error("media server answered {0}")]
     Status(reqwest::StatusCode),
+    #[error("media upload failed: {0}")]
+    UploadFailed(String),
 }
 
 pub fn hkdf_info(media_type: &str) -> Option<&'static str> {
@@ -201,6 +209,92 @@ pub async fn download(http: &reqwest::Client, media: &MediaRef) -> Result<Vec<u8
     )
 }
 
+pub fn upload_path(media_type: &str) -> Option<&'static str> {
+    Some(match media_type {
+        "image" | "sticker" | "thumbnail-link" => "/mms/image",
+        "video" | "gif" | "ptv" => "/mms/video",
+        "audio" | "ptt" => "/mms/audio",
+        "document" => "/mms/document",
+        _ => return None,
+    })
+}
+
+#[derive(Debug, Clone)]
+pub struct MediaConn {
+    pub auth: String,
+    pub hosts: Vec<String>,
+    pub ttl: Duration,
+}
+
+pub fn parse_media_conn(response: &Node) -> Option<MediaConn> {
+    let node = response.child("media_conn")?;
+    let hosts: Vec<String> = node
+        .children()
+        .iter()
+        .filter(|child| child.tag == "host")
+        .filter_map(|host| host.attr("hostname").map(str::to_owned))
+        .collect();
+    if hosts.is_empty() {
+        return None;
+    }
+    Some(MediaConn {
+        auth: node.attr("auth")?.to_owned(),
+        hosts,
+        ttl: Duration::from_secs(node.attr("ttl").and_then(|ttl| ttl.parse().ok()).unwrap_or(300)),
+    })
+}
+
+fn encode_uri_component(text: &str) -> String {
+    text.bytes()
+        .map(|byte| match byte {
+            b'A'..=b'Z' | b'a'..=b'z' | b'0'..=b'9' | b'-' | b'_' | b'.' | b'!' | b'~' | b'*' | b'\'' | b'(' | b')' => {
+                char::from(byte).to_string()
+            }
+            other => format!("%{other:02X}"),
+        })
+        .collect()
+}
+
+#[derive(Debug, Clone, Default, serde::Deserialize)]
+pub struct Uploaded {
+    pub url: Option<String>,
+    pub direct_path: Option<String>,
+}
+
+pub async fn upload(http: &reqwest::Client, conn: &MediaConn, media_type: &str, encrypted: &Encrypted) -> Result<Uploaded, MediaError> {
+    let path = upload_path(media_type).ok_or_else(|| MediaError::UnknownType(media_type.to_owned()))?;
+    let token = URL_SAFE_NO_PAD.encode(encrypted.file_enc_sha256);
+    let auth = encode_uri_component(&conn.auth);
+    let mut last_error = String::from("no upload hosts");
+    for host in &conn.hosts {
+        let url = format!("https://{host}{path}/{token}?auth={auth}&token={token}");
+        let response = http
+            .post(&url)
+            .header("Content-Type", "application/octet-stream")
+            .header("Origin", ORIGIN)
+            .body(encrypted.data.clone())
+            .send()
+            .await;
+        let result = match response {
+            Ok(response) => {
+                let status = response.status();
+                match response.bytes().await {
+                    Ok(body) if status.is_success() => serde_json::from_slice::<Uploaded>(&body).map_err(|error| error.to_string()),
+                    Ok(_) => Err(format!("{host} answered {status}")),
+                    Err(error) => Err(error.to_string()),
+                }
+            }
+            Err(error) => Err(error.to_string()),
+        };
+        match result {
+            Ok(uploaded) if uploaded.url.is_some() || uploaded.direct_path.is_some() => return Ok(uploaded),
+            Ok(_) => last_error = format!("{host} returned no url"),
+            Err(error) => last_error = error,
+        }
+    }
+    Err(MediaError::UploadFailed(last_error))
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -215,6 +309,24 @@ mod tests {
         assert!(matches!(decrypt(&tampered, &encrypted.media_key, "sticker", &Expected::default()), Err(MediaError::BadMac)));
         assert!(matches!(decrypt(&tampered, &encrypted.media_key, "sticker", &expected), Err(MediaError::BadHash)));
         assert!(matches!(decrypt(&encrypted.data, &encrypted.media_key, "video", &Expected::default()), Err(MediaError::BadMac)));
+    }
+
+    #[test]
+    fn upload_helpers_match_baileys_encoding() {
+        assert_eq!(encode_uri_component("a+b/c=d e"), "a%2Bb%2Fc%3Dd%20e");
+        assert_eq!(upload_path("sticker"), Some("/mms/image"));
+        assert_eq!(upload_path("ptt"), Some("/mms/audio"));
+        let response = Node::new(
+            "iq",
+            &[],
+            crate::binary::Content::Nodes(vec![Node::new(
+                "media_conn",
+                &[("auth", "token+/="), ("ttl", "120")],
+                crate::binary::Content::Nodes(vec![Node::new("host", &[("hostname", "mmg.whatsapp.net")], crate::binary::Content::None)]),
+            )]),
+        );
+        let conn = parse_media_conn(&response).unwrap();
+        assert_eq!((conn.auth.as_str(), conn.hosts.as_slice(), conn.ttl), ("token+/=", &["mmg.whatsapp.net".to_owned()][..], Duration::from_secs(120)));
     }
 
     #[test]

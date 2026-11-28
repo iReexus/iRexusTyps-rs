@@ -6,7 +6,10 @@ use crate::auth::Me;
 use crate::binary::jid;
 use crate::binary::{Content, Node};
 use crate::crypto;
-use crate::proto::message::{DeviceSentMessage, ExtendedTextMessage};
+use crate::media::{Encrypted, Uploaded};
+use crate::proto::message::{
+    AudioMessage, DeviceSentMessage, DocumentMessage, ExtendedTextMessage, ImageMessage, StickerMessage, VideoMessage,
+};
 use crate::proto::{ContextInfo, Message};
 
 #[derive(Debug, Clone)]
@@ -116,30 +119,133 @@ pub fn generate_message_id(me_id: &str) -> String {
     format!("3EB0{}", &hex[..18])
 }
 
+pub fn quote_context(quoted: &IncomingMessage, me: &Me) -> ContextInfo {
+    let mut quoted_message = quoted.message.clone();
+    if let Some(extended) = quoted_message.extended_text_message.as_mut() {
+        extended.context_info = None;
+    }
+    let participant = if quoted.from_me { me.id.clone() } else { quoted.sender.clone() };
+    ContextInfo {
+        stanza_id: Some(quoted.id.clone()),
+        participant: Some(participant),
+        quoted_message: Some(Box::new(quoted_message)),
+        ..Default::default()
+    }
+}
+
 pub fn text_message(text: &str, quoted: Option<&IncomingMessage>, me: &Me) -> Message {
     match quoted {
         None => Message { conversation: Some(text.to_owned()), ..Default::default() },
-        Some(quoted) => {
-            let mut quoted_message = quoted.message.clone();
-            if let Some(extended) = quoted_message.extended_text_message.as_mut() {
-                extended.context_info = None;
-            }
-            let participant = if quoted.from_me { me.id.clone() } else { quoted.sender.clone() };
-            Message {
-                extended_text_message: Some(Box::new(ExtendedTextMessage {
-                    text: Some(text.to_owned()),
-                    context_info: Some(Box::new(ContextInfo {
-                        stanza_id: Some(quoted.id.clone()),
-                        participant: Some(participant),
-                        quoted_message: Some(Box::new(quoted_message)),
-                        ..Default::default()
-                    })),
-                    ..Default::default()
-                })),
+        Some(quoted) => Message {
+            extended_text_message: Some(Box::new(ExtendedTextMessage {
+                text: Some(text.to_owned()),
+                context_info: Some(Box::new(quote_context(quoted, me))),
                 ..Default::default()
-            }
+            })),
+            ..Default::default()
+        },
+    }
+}
+
+#[derive(Debug, Clone)]
+pub enum OutgoingMedia {
+    Image { data: Vec<u8>, mimetype: String, caption: Option<String> },
+    Video { data: Vec<u8>, mimetype: String, caption: Option<String>, gif: bool },
+    Audio { data: Vec<u8>, mimetype: String, ptt: bool },
+    Document { data: Vec<u8>, mimetype: String, file_name: String, caption: Option<String> },
+    Sticker { data: Vec<u8> },
+}
+
+impl OutgoingMedia {
+    pub fn media_type(&self) -> &'static str {
+        match self {
+            Self::Image { .. } => "image",
+            Self::Video { gif: true, .. } => "gif",
+            Self::Video { .. } => "video",
+            Self::Audio { ptt: true, .. } => "ptt",
+            Self::Audio { .. } => "audio",
+            Self::Document { .. } => "document",
+            Self::Sticker { .. } => "sticker",
         }
     }
+
+    pub fn data(&self) -> &[u8] {
+        match self {
+            Self::Image { data, .. }
+            | Self::Video { data, .. }
+            | Self::Audio { data, .. }
+            | Self::Document { data, .. }
+            | Self::Sticker { data } => data,
+        }
+    }
+}
+
+pub fn media_message(media: &OutgoingMedia, uploaded: &Uploaded, encrypted: &Encrypted, context: Option<ContextInfo>) -> Message {
+    let timestamp = SystemTime::now().duration_since(UNIX_EPOCH).map_or(0, |elapsed| elapsed.as_secs());
+    let context = context.map(Box::new);
+    let file_length = Some(media.data().len() as u64);
+    macro_rules! media_fields {
+        ($kind:ident { $($field:ident: $value:expr),* $(,)? }) => {
+            $kind {
+                url: uploaded.url.clone(),
+                direct_path: uploaded.direct_path.clone(),
+                media_key: Some(encrypted.media_key.to_vec()),
+                file_enc_sha256: Some(encrypted.file_enc_sha256.to_vec()),
+                file_sha256: Some(encrypted.file_sha256.to_vec()),
+                file_length,
+                media_key_timestamp: Some(timestamp as i64),
+                context_info: context.clone(),
+                $($field: $value,)*
+                ..Default::default()
+            }
+        };
+    }
+    match media {
+        OutgoingMedia::Image { mimetype, caption, .. } => Message {
+            image_message: Some(Box::new(media_fields!(ImageMessage { mimetype: Some(mimetype.clone()), caption: caption.clone() }))),
+            ..Default::default()
+        },
+        OutgoingMedia::Video { mimetype, caption, gif, .. } => Message {
+            video_message: Some(Box::new(media_fields!(VideoMessage {
+                mimetype: Some(mimetype.clone()),
+                caption: caption.clone(),
+                gif_playback: Some(*gif),
+            }))),
+            ..Default::default()
+        },
+        OutgoingMedia::Audio { mimetype, ptt, .. } => Message {
+            audio_message: Some(Box::new(media_fields!(AudioMessage { mimetype: Some(mimetype.clone()), ptt: Some(*ptt) }))),
+            ..Default::default()
+        },
+        OutgoingMedia::Document { mimetype, file_name, caption, .. } => Message {
+            document_message: Some(Box::new(media_fields!(DocumentMessage {
+                mimetype: Some(mimetype.clone()),
+                file_name: Some(file_name.clone()),
+                caption: caption.clone(),
+            }))),
+            ..Default::default()
+        },
+        OutgoingMedia::Sticker { .. } => Message {
+            sticker_message: Some(Box::new(media_fields!(StickerMessage { mimetype: Some("image/webp".into()) }))),
+            ..Default::default()
+        },
+    }
+}
+
+pub fn media_type_of(message: &Message) -> Option<&'static str> {
+    if message.image_message.is_some() {
+        return Some("image");
+    }
+    if let Some(video) = &message.video_message {
+        return Some(if video.gif_playback == Some(true) { "gif" } else { "video" });
+    }
+    if let Some(audio) = &message.audio_message {
+        return Some(if audio.ptt == Some(true) { "ptt" } else { "audio" });
+    }
+    if message.document_message.is_some() {
+        return Some("document");
+    }
+    message.sticker_message.is_some().then_some("sticker")
 }
 
 pub fn device_sent(destination: &str, message: &Message) -> Message {

@@ -3,7 +3,7 @@ use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
 use irexustyps::client::{Client, ClientEvent};
-use irexustyps::message::IncomingMessage;
+use irexustyps::message::{IncomingMessage, OutgoingMedia};
 use irexustyps::payload::DEFAULT_WA_VERSION;
 use qrcode::QrCode;
 use qrcode::render::unicode::Dense1x2;
@@ -44,6 +44,12 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
                     if message.from_me { " (me)" } else { "" },
                     if message.offline { " (offline)" } else { "" },
                 );
+                let caption = message.message.image_message.as_ref().and_then(|image| image.caption.as_deref());
+                if caption.is_some_and(|caption| caption.trim().eq_ignore_ascii_case(".echo")) && !message.offline {
+                    let client = client.clone();
+                    tokio::spawn(async move { echo_image(&client, &message).await });
+                    continue;
+                }
                 let is_resp = message.text().is_some_and(|text| text.trim().eq_ignore_ascii_case(".resp"));
                 if is_resp && !message.offline {
                     let (client, stats) = (client.clone(), Arc::clone(&stats));
@@ -93,6 +99,21 @@ async fn respond(
     match client.send_text(&message.chat, &text, Some(message)).await {
         Ok(id) => println!("replied {id} to {} in {respond_ms:.2} ms", message.chat),
         Err(error) => eprintln!("failed to reply: {error}"),
+    }
+}
+
+async fn echo_image(client: &Client, message: &IncomingMessage) {
+    let started = Instant::now();
+    let (data, mimetype) = match client.download_media(&message.message).await {
+        Ok(downloaded) => downloaded,
+        Err(error) => return eprintln!("failed to download image: {error}"),
+    };
+    let downloaded_in = started.elapsed();
+    let caption = format!("echo {} bytes, download {} ms", data.len(), downloaded_in.as_millis());
+    let media = OutgoingMedia::Image { data, mimetype: mimetype.unwrap_or_else(|| "image/jpeg".into()), caption: Some(caption) };
+    match client.send_media(&message.chat, media, Some(message)).await {
+        Ok(id) => println!("echoed image {id} in {} ms", started.elapsed().as_millis()),
+        Err(error) => eprintln!("failed to echo image: {error}"),
     }
 }
 
